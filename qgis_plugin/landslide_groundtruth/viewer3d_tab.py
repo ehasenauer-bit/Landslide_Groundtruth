@@ -1075,10 +1075,8 @@ class Viewer3DTab(QWidget):
         base_out = self.dock.results_dir()     # this project's folder once it's saved
         out_dir = os.path.join(base_out, "viewer3d")
         os.makedirs(out_dir, exist_ok=True)
-        # source in the cache name so ArcticDEM and 3DEP at the same epsg/res don't
-        # clobber each other.
-        src_tag = cand.get("dem_source", "src")
-        out_path = os.path.join(out_dir, f"terrain_{epsg}_{res}m_{src_tag}.tif")
+        out_path = self._terrain_path(out_dir, epsg, res,
+                                      cand.get("dem_source", "src"), lat, lon)
         urls = self._mosaic_urls_for(cand, lat, lon, radius)
         if not urls:
             self._warn("Selected DEM candidate has no data URL.")
@@ -1100,6 +1098,19 @@ class Viewer3DTab(QWidget):
             url=urls, bounds=bounds, epsg=epsg, res=res, out_path=out_path,
             sign=bool(cand.get("needs_signing")))
         QgsApplication.taskManager().addTask(self._warp_task)
+
+    @staticmethod
+    def _terrain_path(out_dir, epsg, res, src_tag, lat, lon):
+        """Where a terrain warp is written: one file per source AND per place.
+
+        The source is in the name so ArcticDEM and 3DEP at the same epsg/res don't
+        clobber each other. The AOI centre is in it because the name used to stop
+        at terrain_<epsg>_<res>m_<src>.tif: any two events in one UTM zone wrote the
+        same file, and an unsaved project (which writes into the SHARED results
+        folder) silently replaced the terrain of every older project still pointing
+        there — Azumi's 3D figure came out black over a DEM ~100 km away."""
+        return os.path.join(
+            out_dir, f"terrain_{epsg}_{res}m_{src_tag}_{lat:.3f}_{lon:.3f}.tif")
 
     @staticmethod
     def _warp_worker(task, url, bounds, epsg, res, out_path, sign=False):
@@ -1450,8 +1461,13 @@ class Viewer3DTab(QWidget):
         proj = QgsProject.instance()
         ba_ids = self._checked_ids(self.before_combo) + \
             self._checked_ids(self.after_combo)
-        extent = self._drape_crop_extent(
-            scene_crs, [proj.mapLayer(i) for i in ba_ids], extent)
+        ba_layers = [proj.mapLayer(i) for i in ba_ids]
+        miss = self._terrain_miss(scene_crs, ba_layers, extent)
+        if miss:                 # still open it: the terrain itself may be wanted
+            self._log(miss)
+            self._warn("The terrain is somewhere else — the imagery won't drape "
+                       "on it. See the log.")
+        extent = self._drape_crop_extent(scene_crs, ba_layers, extent)
         center = extent.center()
         zc = self._dem_mean_z if self._dem_mean_z is not None else 0.0
 
@@ -2118,6 +2134,14 @@ class Viewer3DTab(QWidget):
         if not scene_crs.isValid() or extent.isEmpty():
             self._warn("Could not derive a projected scene CRS/extent from the DEM.")
             return
+        # Imagery that never touches the DEM renders as bare background, and the
+        # page used to ship that as a finished, all-black figure.
+        miss = self._terrain_miss(scene_crs, before + after, extent)
+        if miss:
+            self._log(miss)
+            self._warn("The terrain is somewhere else — nothing to drape the "
+                       "imagery on. See the log.")
+            return
         # Clip the terrain to where the before/after imagery actually HAS pixels —
         # the intersection of their valid-data footprints (two scenes can share a
         # bounding box yet cover very different ground via nodata fill), clamped to
@@ -2693,6 +2717,37 @@ class Viewer3DTab(QWidget):
             except Exception:
                 return None
         return rect
+
+    def _terrain_miss(self, scene_crs, layers, dem_extent):
+        """Why the ticked imagery cannot drape on this terrain, or "" if it can.
+
+        Only when the imagery's whole file footprint misses the DEM — then every
+        texture is guaranteed to render as bare background. The usual cause is a
+        terrain file that now holds another place: before terrain names carried
+        the AOI, another event's fetch could overwrite it (see _terrain_path)."""
+        img = self._imagery_extent(scene_crs, [l for l in layers if l is not None])
+        if img is None or img.isEmpty() or img.intersects(dem_extent):
+            return ""
+        to_ll = QgsCoordinateTransform(
+            scene_crs, QgsCoordinateReferenceSystem("EPSG:4326"), QgsProject.instance())
+
+        def where(pt):
+            try:
+                p = to_ll.transform(pt)
+                return f"{p.y():.3f}, {p.x():.3f}"
+            except Exception:
+                return "?"
+        # scene_crs is projected (UTM), so this is metres
+        dc, ic = dem_extent.center(), img.center()
+        km = math.hypot(ic.x() - dc.x(), ic.y() - dc.y()) / 1000.0
+        dem = self._dem_layer
+        name = (f"{dem.name()} ({os.path.basename(dem.source())})"
+                if dem is not None else "The terrain")
+        return (f"Terrain does not overlap the ticked Before/After imagery: "
+                f"{name} is centred at {where(dc)}, ~{km:.0f} km from the imagery "
+                f"at {where(ic)}. That file now holds another place — most likely "
+                f"another event's terrain fetch overwrote it. Fetch terrain again "
+                f"(Terrain section), then retry.")
 
     def _drape_crop_extent(self, scene_crs, layers, dem_extent):
         """Extent to clip the 3D scene to: the INTERSECTION of the drape layers'
