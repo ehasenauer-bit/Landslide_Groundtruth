@@ -1,21 +1,22 @@
-"""Draw centerline saves the line as a shapefile in the project's shp_files folder.
+"""Draw centerline saves the line as a GeoPackage in the project's gpkg_files folder.
 
 Run with tests/run_all.sh, or directly with QGIS's bundled python:
     /Applications/QGIS-LTR.app/Contents/Frameworks/bin/python3 tests/test_centerline_saved.py
 
 The centerline used to go into a memory layer, lost with any QGIS restart. It is
-now shp_files/landslide_centerlines.shp beside the .qgz — one file holding every
-slide's line, like the outlines it is spined from.
+now gpkg_files/landslide_centerlines.gpkg beside the .qgz — one file holding every
+slide's line, with its style inside it, like the outlines it is spined from.
 
 Checks: the line is in the FILE the moment it is drawn (read back through a
 separate layer), with its slide, length and method; the layer is left in edit
 mode for trimming, with nothing unsaved; a trim's new length waits for the trim's
 own Save, while numbers for an untouched line go straight to disk; drawing the
-next slide never saves a trim behind the user's back; a shapefile renumbering its
-features after a delete doesn't lose the current slide's line; a file already in
-the folder is added to rather than written over (and a foreign file of that name
-is left alone); an old memory layer of the same name is not reused; and the
-reopened project reads the file.
+next slide never saves a trim behind the user's back; a delete doesn't lose the
+current slide's line; a file already in the folder is added to rather than
+written over (and a foreign file of that name is left alone); an old memory layer
+of the same name is not reused; the reopened project reads the file; and an older
+project whose centerlines are a shapefile keeps adding to it, still finding its
+slide's line after a delete renumbers the shapefile.
 """
 import os, sys, tempfile
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -116,8 +117,8 @@ A = tempfile.mkdtemp(prefix="proj centerline ")    # a space, like the real fold
 project.setCrs(QgsCoordinateReferenceSystem("EPSG:3338"))
 QGZ = os.path.join(A, "event A.qgz")
 project.write(QGZ)
-SHP = os.path.join(A, "shp_files")
-PATH = os.path.join(SHP, "landslide_centerlines.shp")
+GPKG = os.path.join(A, "gpkg_files")
+PATH = os.path.join(GPKG, "landslide_centerlines.gpkg")
 
 # a long, bent slide in Alaska Albers: 3 km down, a dog-leg, ~400 m wide
 total = outline("Total Area", "POLYGON((0 1000000, 400 1000000, 400 1002000, "
@@ -125,17 +126,17 @@ total = outline("Total Area", "POLYGON((0 1000000, 400 1000000, 400 1002000, "
 source = outline("Source Area (best)", "POLYGON((0 1000000, 400 1000000, "
                                        "400 1000500, 0 1000500, 0 1000000))")
 
-print("=== Draw centerline writes the line into shp_files/ at once ===")
+print("=== Draw centerline writes the line into gpkg_files/ at once ===")
 c = measure("Slide one")
 check("measured, so the centerline can be drawn",
       c is not None and tab.centerline_btn.isEnabled())
 tab._draw_centerline()
 cl = tab._existing_centerline_layer()
-check(f"the file is shp_files/landslide_centerlines.shp in the project folder",
+check(f"the file is gpkg_files/landslide_centerlines.gpkg in the project folder",
       os.path.isfile(PATH))
-check("the layer reads from it, as an ESRI Shapefile",
+check("the layer reads from it, as a GeoPackage",
       cl is not None and cl.providerType() == "ogr"
-      and cl.dataProvider().storageType() == "ESRI Shapefile"
+      and cl.dataProvider().storageType() == "GPKG"
       and cl.source().split("|", 1)[0] == PATH)
 check(f"named “{VT.CENTERLINE_LAYER}”", cl is not None and cl.name() == VT.CENTERLINE_LAYER)
 disk = on_disk(PATH)
@@ -146,8 +147,11 @@ check(f"with its slide, length and method ({f1 and f1['slide']}, "
       f"{f1 and f1['length_m']:.1f} m, {f1 and f1['method']})",
       f1 is not None and f1["slide"] == "Slide one"
       and abs(f1["length_m"] - c["length"]) < 0.01 and f1["method"])
-check("a red line style stored beside it (.qml)",
-      os.path.isfile(os.path.join(SHP, "landslide_centerlines.qml")))
+probe = QgsVectorLayer(PATH, "probe", "ogr")
+check("a red line style stored inside it, with no .qml beside it",
+      probe.renderer().symbol().color().name() == "#ff2020"
+      and not os.path.exists(os.path.join(GPKG, "landslide_centerlines.qml")))
+del probe
 check("left in edit mode for trimming, with nothing unsaved",
       cl.isEditable() and not cl.isModified()
       and dock.iface.activeLayer() is cl)
@@ -196,7 +200,7 @@ check("slide one's trim is still pending, not saved",
 cl.rollBack()
 cl.startEditing()
 
-print("\n=== a shapefile renumbers on delete: the slide's line is still found ===")
+print("\n=== a deleted line: the slide's line is still found ===")
 cl.deleteFeature(one_fid)
 cl.commitChanges()
 fids = {f["slide"]: f.id() for f in on_disk(PATH).values()}
@@ -220,7 +224,7 @@ check(f"the same file is reloaded and appended to ({len(disk)} lines)",
       cl is not None and cl.source().split("|", 1)[0] == PATH and len(disk) == 2
       and {f["slide"] for f in disk.values()} == {"Slide two", "Slide three"})
 check("no second file was started",
-      not os.path.exists(os.path.join(SHP, "landslide_centerlines_2.shp")))
+      not os.path.exists(os.path.join(GPKG, "landslide_centerlines_2.gpkg")))
 
 print("\n=== the reopened project reads the lines from the file ===")
 cl.commitChanges()
@@ -245,22 +249,23 @@ total = outline("Total Area", "POLYGON((0 1000000, 400 1000000, 400 1002000, "
 measure("Slide B")
 tab._draw_centerline()
 cl = tab._existing_centerline_layer()
-check("the line went to shp_files/ in this project's folder, not the memory layer",
+check("the line went to gpkg_files/ in this project's folder, not the memory layer",
       cl is not None and cl is not old and cl.providerType() == "ogr"
       and old.featureCount() == 0
-      and len(on_disk(os.path.join(B, "shp_files", "landslide_centerlines.shp"))) == 1)
+      and len(on_disk(os.path.join(B, "gpkg_files", "landslide_centerlines.gpkg"))) == 1)
 check("and the log says the old layer was left alone",
       "older scratch layer" in tab.log.toPlainText())
 
 print("\n=== a foreign file of that name is left alone ===")
 C = tempfile.mkdtemp(prefix="proj foreign ")
-os.makedirs(os.path.join(C, "shp_files"))
+os.makedirs(os.path.join(C, "gpkg_files"))
 from qgis.core import QgsVectorFileWriter
 pts = QgsVectorLayer("Point?crs=EPSG:3338&field=name:string", "pts", "memory")
 p = QgsFeature(pts.fields()); p.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(0, 1e6)))
 pts.dataProvider().addFeatures([p])
-opts = QgsVectorFileWriter.SaveVectorOptions(); opts.driverName = "ESRI Shapefile"
-foreign = os.path.join(C, "shp_files", "landslide_centerlines.shp")
+opts = QgsVectorFileWriter.SaveVectorOptions(); opts.driverName = "GPKG"
+opts.layerName = "landslide_centerlines"
+foreign = os.path.join(C, "gpkg_files", "landslide_centerlines.gpkg")
 QgsVectorFileWriter.writeAsVectorFormatV3(pts, foreign, project.transformContext(), opts)
 stamp = os.path.getmtime(foreign)
 project.clear()
@@ -271,10 +276,48 @@ total = outline("Total Area", "POLYGON((0 1000000, 400 1000000, 400 1002000, "
 measure("Slide C")
 tab._draw_centerline()
 cl = tab._existing_centerline_layer()
-check("the point file is untouched and the line goes to landslide_centerlines_2.shp",
+check("the point file is untouched and the line goes to landslide_centerlines_2.gpkg",
       os.path.getmtime(foreign) == stamp and len(on_disk(foreign)) == 1
       and cl is not None
-      and os.path.basename(cl.source().split("|", 1)[0]) == "landslide_centerlines_2.shp")
+      and os.path.basename(cl.source().split("|", 1)[0]) == "landslide_centerlines_2.gpkg")
+
+print("\n=== an older project's shapefile centerlines are added to, not split ===")
+D = tempfile.mkdtemp(prefix="proj shp ")
+os.makedirs(os.path.join(D, "shp_files"))
+project.clear()
+project.setCrs(QgsCoordinateReferenceSystem("EPSG:3338"))
+project.write(os.path.join(D, "event D.qgz"))
+OLD_SHP = os.path.join(D, "shp_files", "landslide_centerlines.shp")
+blank = QgsVectorLayer("LineString?crs=EPSG:3338&field=slide:string(254)"
+                       "&field=length_m:double&field=method:string(254)"
+                       "&field=z_top_m:double&field=z_bot_m:double"
+                       "&field=drop_m:double&field=reach_deg:double", "blank", "memory")
+opts = QgsVectorFileWriter.SaveVectorOptions(); opts.driverName = "ESRI Shapefile"
+QgsVectorFileWriter.writeAsVectorFormatV3(blank, OLD_SHP, project.transformContext(), opts)
+project.addMapLayer(QgsVectorLayer(OLD_SHP, VT.CENTERLINE_LAYER, "ogr"))
+total = outline("Total Area", "POLYGON((0 1000000, 400 1000000, 400 1002000, "
+                              "0 1002000, 0 1000000))")
+measure("Slide D1")
+tab._draw_centerline()
+cl = tab._existing_centerline_layer()
+d1 = tab._current["cl_fid"]
+c4 = measure("Slide D2")
+tab._draw_centerline()
+check(f"both lines went into the project's shapefile ({len(on_disk(OLD_SHP))})",
+      cl is not None and cl.source().split("|", 1)[0] == OLD_SHP
+      and len(on_disk(OLD_SHP)) == 2)
+check("and no GeoPackage was started beside it",
+      not os.path.exists(os.path.join(D, "gpkg_files", "landslide_centerlines.gpkg")))
+cl.deleteFeature(d1)
+cl.commitChanges()
+fids = {f["slide"]: f.id() for f in on_disk(OLD_SHP).values()}
+print(f"       (after the delete the shapefile's ids are {fids}; the row held {c4['cl_fid']})")
+tab.log.clear()
+tab._remeasure_centerline()
+check("a delete renumbers the shapefile, and Re-measure still finds slide D2's line",
+      "gone" not in tab.log.toPlainText()
+      and c4["cl_fid"] == fids.get("Slide D2")
+      and tab._centerline_feature(cl)["slide"] == "Slide D2")
 
 project.clear()
 dock.teardown()

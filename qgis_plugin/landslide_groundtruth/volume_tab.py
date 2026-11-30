@@ -36,8 +36,8 @@ Roles are assigned by layer rather than by map selection, so the input is
 explicit and re-measurable, and layers named for their role — "Total Area",
 "Source Area (low)" — are recognised automatically, so a project that already
 holds the outlines comes up ready to measure. The New buttons create each
-outline already named and assigned, as a shapefile in the project folder's
-shp_files/ rather than a scratch layer — they are the measurement, so they are
+outline already named and assigned, as a GeoPackage in the project folder's
+gpkg_files/ rather than a scratch layer — they are the measurement, so they are
 kept like one (see ROLE_LAYERS); the centerlines go there too. A role layer
 holding several polygons contributes its
 largest; the rest are reported, not combined.
@@ -100,20 +100,20 @@ def _utm_epsg(lat, lon):
     return (32700 if lat < 0 else 32600) + zone
 
 # Every vector file the tab writes — the outlines and the centerlines — goes in
-# this subfolder of the project's own folder (dock.results_dir), as an ESRI
-# Shapefile, so the digitizing sits together and apart from the imagery.
-SHP_DIR = "shp_files"
+# this subfolder of the project's own folder (dock.results_dir), as a GeoPackage,
+# so the digitizing sits together and apart from the imagery. One .gpkg per
+# layer, its style stored inside it, so each outline is ONE file (a shapefile
+# was five, plus a .qml). Projects from before 2026-11-29 keep their shapefiles
+# in shp_files/, where their .qgz still finds them.
+GPKG_DIR = "gpkg_files"
 
 # Layer the derived centerlines are collected in, saved as
-# shp_files/landslide_centerlines.shp. Reused across slides (looked up by name if
-# its id goes stale) so a project keeps one tidy layer rather than one per
+# gpkg_files/landslide_centerlines.gpkg. Reused across slides (looked up by name
+# if its id goes stale) so a project keeps one tidy layer rather than one per
 # measurement — and a file, not a scratch layer, so the lines survive closing
 # QGIS like the outlines they were spined from.
 CENTERLINE_LAYER = "Landslide centerlines"
 CENTERLINE_FILE = "landslide_centerlines"
-# Width of the text fields in those shapefiles: a .dbf text field's maximum. Left
-# unset, GDAL writes 255 and warns every time that it truncated it to this.
-TEXT_WIDTH = 254
 
 # Whether the explanatory text is showing. Per user, not per project: it is about
 # how well you know the tab, not about the slide — so QgsSettings, not the .qgz.
@@ -151,8 +151,8 @@ ROLE_NAME_ANY = frozenset().union(*ROLE_NAME_TOKENS.values())
 SOURCE_ROLES = (("best", "best"), ("low", "low"), ("high", "high"))
 
 # Every outline role, and what its New button produces: (role label as the
-# drop-down spells it, layer-name suffix, file stem, fill style). Shapefiles in
-# the project's shp_files/ folder rather than memory layers — they ARE the measurement,
+# drop-down spells it, layer-name suffix, file stem, fill style). GeoPackages in
+# the project's gpkg_files/ folder rather than memory layers — they ARE the measurement,
 # so leaving them in memory puts the afternoon's digitizing one forgotten "Save
 # Features As…" away from being lost. The suffix carries the role word (see
 # ROLE_NAME_TOKENS above), so the project reopens with the drop-down already
@@ -194,7 +194,7 @@ AREA_EXPRESSION = ("round(area(transform($geometry, @layer_crs, 'EPSG:6933'))"
                    " / 1e6, 4)")
 
 # What each role's New button says it does.
-_SAVED = (f"Saved as a shapefile in this project's {SHP_DIR} folder, not a "
+_SAVED = (f"Saved as a GeoPackage in this project's {GPKG_DIR} folder, not a "
           "scratch layer — the outline survives closing QGIS, and the project "
           "reopens measuring it. Press it again for another attempt: an "
           "existing file is never written over.")
@@ -301,7 +301,7 @@ class VolumeTab(QWidget):
         self.settings = dock.settings
         self._current = None        # the slide on screen — the same dict as its row
         self._rows = []             # result rows (raw values), one per slide name
-        self._cl_layer_id = None    # the centerline layer (shp_files/)
+        self._cl_layer_id = None    # the centerline layer (gpkg_files/)
         self._cl_fid = None         # centerline feature for the current slide
         self._planar_noted = False  # measurement-mode note already logged
         self._watched = []          # layer ids whose edit signals we follow
@@ -419,7 +419,7 @@ class VolumeTab(QWidget):
         """Which outlines are measured — and the buttons that make them.
 
         Each role is one row: its layer picker, New (create the outline as a
-        shapefile in the project's shp_files/, named and assigned, and start drawing)
+        GeoPackage in the project's gpkg_files/, named and assigned, and start drawing)
         and Draw (digitize another polygon into the assigned layer). Creating,
         naming, saving and assigning an outline is one intention, and splitting
         it across panels is how an afternoon's digitizing ends up in a memory
@@ -437,7 +437,7 @@ class VolumeTab(QWidget):
             "deposit inflates it. TOTAL (red) — the whole affected area: source "
             "scar, runout track and deposit; it gives the implied mean depth, "
             "the centerline, and the feature Write to layer stamps. New makes "
-            f"the outline as a shapefile in the project's {SHP_DIR} folder, "
+            f"the outline as a GeoPackage in the project's {GPKG_DIR} folder, "
             "assigned and ready to draw; Draw adds another polygon to the "
             "assigned layer (a layer is measured by its largest polygon)."))
 
@@ -888,7 +888,7 @@ class VolumeTab(QWidget):
         return False
 
     def _outline_dir(self):
-        """Folder the outlines and centerlines are written to: shp_files/ in the
+        """Folder the outlines and centerlines are written to: gpkg_files/ in the
         open project's own folder (see dock.results_dir), created if it isn't
         there yet. "" when there is nowhere to write — a project that has never
         been saved AND no Results folder set in Environment. This does NOT fall
@@ -897,18 +897,28 @@ class VolumeTab(QWidget):
         base = self.dock.results_dir()
         if not base:
             return ""
-        out_dir = os.path.join(base, SHP_DIR)
+        out_dir = os.path.join(base, GPKG_DIR)
         try:
             os.makedirs(out_dir, exist_ok=True)   # <tools>/out/interactive may not exist yet
         except OSError:
             return ""
         return out_dir if os.path.isdir(out_dir) else ""
 
-    def _write_shapefile(self, scratch, path):
-        """Write the (empty) memory layer `scratch` out as the shapefile `path`.
-        True on success; on failure the reason is shown and False returned."""
+    @staticmethod
+    def _gpkg_uri(path):
+        """The layer source for a GeoPackage this tab wrote: the file, and the
+        one layer in it, which is named after the file. Named rather than left
+        to "the first layer", so a .gpkg that has gained a second layer still
+        opens the outline."""
+        return f"{path}|layername={os.path.splitext(os.path.basename(path))[0]}"
+
+    def _write_gpkg(self, scratch, path):
+        """Write the (empty) memory layer `scratch` out as the GeoPackage `path`,
+        its one layer named after the file (see _gpkg_uri). True on success; on
+        failure the reason is shown and False returned."""
         opts = QgsVectorFileWriter.SaveVectorOptions()
-        opts.driverName = "ESRI Shapefile"
+        opts.driverName = "GPKG"
+        opts.layerName = os.path.splitext(os.path.basename(path))[0]
         opts.fileEncoding = "UTF-8"
         try:
             ctx = QgsProject.instance().transformContext()
@@ -926,26 +936,26 @@ class VolumeTab(QWidget):
             return False
         return True
 
-    def _save_style_beside(self, layer, path):
-        """Store the layer's style as a .qml beside its shapefile — QGIS loads
-        it with the file, so it opens in the same colours, with its area kept
-        current, in any project it is dropped into."""
-        qml = os.path.splitext(path)[0] + ".qml"
+    def _store_style(self, layer, path):
+        """Store the layer's style inside its GeoPackage, as the default — QGIS
+        loads it with the file, so it opens in the same colours, with its area
+        kept current, in any project it is dropped into, with no .qml beside it
+        to lose."""
         try:
-            _msg, ok = layer.saveNamedStyle(qml)
+            _res, msg = layer.saveStyleToDatabaseV2(layer.name(), "", True, "")
         except Exception as e:                       # noqa: BLE001 — a nicety
-            ok, _msg = False, str(e)
-        if not ok:
-            self._append_log(f"Could not store the style as {qml}: {_msg}")
+            msg = str(e) or "unknown error"
+        if msg:
+            self._append_log(f"Could not store the style in {path}: {msg}")
 
     def _new_role_layer(self, role):
         """Create one role's outline on disk, assign it to that role and start
         digitizing — in one press.
 
-        A shapefile in the project's shp_files/ rather than a memory layer,
+        A GeoPackage in the project's gpkg_files/ rather than a memory layer,
         because these ARE the measurement: a scratch layer loses the digitizing
         to any QGIS restart, and the project that reopens has nothing to
-        measure. Digitizing into a shapefile writes to the file every time editing is
+        measure. Digitizing into a file writes to it every time editing is
         toggled off, so the outline is kept by the same gesture that finishes
         it. Assigning the role here is the point of the button — the layer is
         also NAMED for its role, so the drop-down refills itself when the
@@ -955,7 +965,7 @@ class VolumeTab(QWidget):
         if not out_dir:
             self._notify(
                 "Nowhere to save the outline. Save this QGIS project first — "
-                f"outlines are written to {SHP_DIR} beside its .qgz — or set "
+                f"outlines are written to {GPKG_DIR} beside its .qgz — or set "
                 "“Results (unsaved projects)” in Environment.",
                 level=Qgis.MessageLevel.Warning)
             return
@@ -963,14 +973,14 @@ class VolumeTab(QWidget):
         slide = self.name_edit.text().strip() or "slide"
         safe = re.sub(r"[^A-Za-z0-9_-]+", "_", slide).strip("_") or "slide"
         name = f"{slide} {suffix}"
-        path = os.path.join(out_dir, f"{safe}_{stem}.shp")
+        path = os.path.join(out_dir, f"{safe}_{stem}.gpkg")
         # Never write over an outline that is already there — it may be the
         # last session's work, and digitizing is slow to redo. File and layer
         # name step up together so the folder still reads like the layer panel.
         n = 1
         while os.path.exists(path) or QgsProject.instance().mapLayersByName(name):
             n += 1
-            path = os.path.join(out_dir, f"{safe}_{stem}_{n}.shp")
+            path = os.path.join(out_dir, f"{safe}_{stem}_{n}.gpkg")
             name = f"{slide} {suffix} {n}"
 
         crs = self._target_crs()
@@ -980,17 +990,17 @@ class VolumeTab(QWidget):
             return
         scratch.dataProvider().addAttributes(self._outline_fields())
         scratch.updateFields()
-        if not self._write_shapefile(scratch, path):
+        if not self._write_gpkg(scratch, path):
             return
 
-        layer = QgsVectorLayer(path, name, "ogr")
+        layer = QgsVectorLayer(self._gpkg_uri(path), name, "ogr")
         if not layer.isValid():
             self._notify(
                 f"Wrote {path} but QGIS could not load it back — add it by "
                 f"hand and assign it to {label}.", level=Qgis.MessageLevel.Warning)
             return
         self._prepare_outline(layer, style)
-        self._save_style_beside(layer, path)
+        self._store_style(layer, path)
         # read before the layer is added: adding it runs the name match, which
         # may hand the role over on its own, and then nothing would be left to
         # say which layer this one displaced.
@@ -1018,7 +1028,7 @@ class VolumeTab(QWidget):
     @staticmethod
     def _outline_fields():
         """The attribute fields every outline the tab creates starts with."""
-        return [QgsField("slide", QMetaType.Type.QString, len=TEXT_WIDTH),
+        return [QgsField("slide", QMetaType.Type.QString),
                 QgsField(AREA_FIELD, QMetaType.Type.Double)]
 
     def _prepare_outline(self, layer, style):
@@ -1220,7 +1230,7 @@ class VolumeTab(QWidget):
             "Derives the medial-axis spine of the chosen outline (the total "
             "landslide outline by default) — it follows the slide's bends "
             f"instead of cutting across them — into “{CENTERLINE_LAYER}”, saved "
-            f"as {SHP_DIR}/{CENTERLINE_FILE}.shp in the project's folder and "
+            f"as {GPKG_DIR}/{CENTERLINE_FILE}.gpkg in the project's folder and "
             "left in edit mode so you can trim the ends with the Vertex Tool. "
             "Re-measure afterwards to pick up your edits, and save them to keep "
             "them in the file. With an elevation "
@@ -1262,7 +1272,7 @@ class VolumeTab(QWidget):
         self.centerline_btn.setToolTip(
             "Derive the runout centerline for the measured slide, spined from the "
             "outline above, and save it to "
-            f"{SHP_DIR}/{CENTERLINE_FILE}.shp in this project's folder — one "
+            f"{GPKG_DIR}/{CENTERLINE_FILE}.gpkg in this project's folder — one "
             "file holds every slide's centerline. Enabled after a successful "
             "Measure.")
         self.centerline_btn.clicked.connect(self._draw_centerline)
@@ -1806,9 +1816,10 @@ class VolumeTab(QWidget):
         """The current slide's centerline feature in `cl_layer`, or None.
 
         Found by the id recorded when it was drawn, checked against the slide
-        name: a shapefile renumbers its features when one is deleted and saved,
-        so that id can come to name another slide's line. Then the slide's
-        newest line is looked up by name instead, and its id remembered."""
+        name: an older project's centerline file is a shapefile, which
+        renumbers its features when one is deleted and saved, so that id can
+        come to name another slide's line. Then the slide's newest line is
+        looked up by name instead, and its id remembered."""
         c = self._current
         name = c.get("name") if c else None
         has_slide = cl_layer.fields().indexOf("slide") >= 0
@@ -2136,14 +2147,16 @@ class VolumeTab(QWidget):
                 and layer.fields().indexOf("length_m") >= 0)
 
     def _centerline_layer(self, crs):
-        """The project's centerline layer — shp_files/landslide_centerlines.shp
-        — created on first use.
+        """The project's centerline layer —
+        gpkg_files/landslide_centerlines.gpkg — created on first use.
 
         When the file is already there but not in the project (removed from
         the Layers panel, or written by another project in this folder) it is
         loaded and added to, not written over: it holds earlier slides' lines.
         A file of that name that isn't one of ours is left alone and the name
-        steps up instead."""
+        steps up instead. A project that already holds a centerline layer keeps
+        adding to it, even an older project's shapefile, so one project's lines
+        stay in one file."""
         layer = self._existing_centerline_layer()
         if layer is not None:
             return layer
@@ -2151,21 +2164,21 @@ class VolumeTab(QWidget):
         if not out_dir:
             self._notify(
                 "Nowhere to save the centerline. Save this QGIS project first — "
-                f"centerlines are written to {SHP_DIR} beside its .qgz — or set "
+                f"centerlines are written to {GPKG_DIR} beside its .qgz — or set "
                 "“Results (unsaved projects)” in Environment.",
                 level=Qgis.MessageLevel.Warning)
             return None
 
-        path = os.path.join(out_dir, f"{CENTERLINE_FILE}.shp")
+        path = os.path.join(out_dir, f"{CENTERLINE_FILE}.gpkg")
         n = 1
         layer = None
         while os.path.exists(path):
-            found = QgsVectorLayer(path, CENTERLINE_LAYER, "ogr")
+            found = QgsVectorLayer(self._gpkg_uri(path), CENTERLINE_LAYER, "ogr")
             if self._is_centerline_file(found):
                 layer = found
                 break
             n += 1
-            path = os.path.join(out_dir, f"{CENTERLINE_FILE}_{n}.shp")
+            path = os.path.join(out_dir, f"{CENTERLINE_FILE}_{n}.gpkg")
 
         if layer is not None:
             self._append_log(
@@ -2178,18 +2191,18 @@ class VolumeTab(QWidget):
                 self._append_log("Could not create the centerline layer.")
                 return None
             scratch.dataProvider().addAttributes([
-                QgsField("slide", QMetaType.Type.QString, len=TEXT_WIDTH),
+                QgsField("slide", QMetaType.Type.QString),
                 QgsField("length_m", QMetaType.Type.Double),
-                QgsField("method", QMetaType.Type.QString, len=TEXT_WIDTH),
+                QgsField("method", QMetaType.Type.QString),
                 QgsField("z_top_m", QMetaType.Type.Double),
                 QgsField("z_bot_m", QMetaType.Type.Double),
                 QgsField("drop_m", QMetaType.Type.Double),
                 QgsField("reach_deg", QMetaType.Type.Double),
             ])
             scratch.updateFields()
-            if not self._write_shapefile(scratch, path):
+            if not self._write_gpkg(scratch, path):
                 return None
-            layer = QgsVectorLayer(path, CENTERLINE_LAYER, "ogr")
+            layer = QgsVectorLayer(self._gpkg_uri(path), CENTERLINE_LAYER, "ogr")
             if not layer.isValid():
                 self._notify(
                     f"Wrote {path} but QGIS could not load it back.",
@@ -2199,7 +2212,7 @@ class VolumeTab(QWidget):
                 {"color": "255,32,32", "width": "0.7"})
             if symbol is not None:
                 layer.setRenderer(QgsSingleSymbolRenderer(symbol))
-            self._save_style_beside(layer, path)
+            self._store_style(layer, path)
             self._append_log(f"Created the centerline file {path}.")
         if any(l.providerType() == "memory"
                for l in QgsProject.instance().mapLayersByName(CENTERLINE_LAYER)):
