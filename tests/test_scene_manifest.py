@@ -355,6 +355,58 @@ with tempfile.TemporaryDirectory() as proj:
 check("an empty / missing folder is no tables, not an error",
       M.collect("") == {} and M.collect("/nonexistent/folder/x") == {})
 
+# ---------------------------------------------------------------- an older project
+# Before results followed the project folder, a Run wrote into the SHARED results
+# folder. A project from then still drapes those files, but its own folder has no
+# qgis_packages: the CSV came out empty and the page's button greyed out. The
+# shared search.json is whichever event searched there last.
+with tempfile.TemporaryDirectory() as root:
+    proj = os.path.join(root, "project")
+    os.makedirs(proj)
+    shared = os.path.join(root, "shared")
+    pkg = os.path.join(shared, "qgis_packages")
+    ev = "AK2099-0202"
+    S2_PRE = "S2A_MSIL2A_20990101T213529_R086_T05VPG_20990101T233244"
+    S2_POST = "S2B_MSIL2A_20990120T213531_R086_T05VPG_20990121T003818"
+    S2_ELSE = "S2A_MSIL2A_20990201T213529_R086_T05VPH_20990201T233244"
+    pre_tif = os.path.join(pkg, f"{ev}_pre_2099-01-01_highlight.tif")
+    post_tif = os.path.join(pkg, f"{ev}_post_2099-01-20_highlight.tif")
+    write(os.path.join(pkg, f"{ev}_metadata.json"), {
+        "event_id": ev, "sensor": "s2", "lat": LAT, "lon": LON, "search_radius_km": R,
+        "pre_scenes": [S2_PRE], "post_scenes": [S2_POST],
+        "pre_dates": ["2099-01-01"], "post_dates": ["2099-01-20"],
+        "layers": [pre_tif, post_tif]})
+    other = {"event_id": "AK2099-0303", "lat": 61.0, "lon": -149.0,
+             "params": {"radius_km": 15, "pre_days": 30, "post_days": 60, "max_cloud": 50.0},
+             "datetime_utc": "2099-02-01T00:00:00", "pre": [], "post": []}
+    write(os.path.join(pkg, "AK2099-0303_metadata.json"), {       # its Run, same folder
+        "event_id": "AK2099-0303", "sensor": "s2", "pre_scenes": [S2_ELSE],
+        "post_scenes": [], "layers": [os.path.join(pkg, "AK2099-0303_pre_x_hdr.tif")]})
+    write(os.path.join(shared, "search.json"), other)
+    pldir = os.path.join(shared, "planet")
+    pl_tif = write(os.path.join(pldir, f"{ev}_post_20990105_200000_10_aaaa_planet_hdr.tif"), "x")
+    write(os.path.join(pldir, "search.json"), other)
+    fig = {"Before": [pre_tif], "After": [post_tif, pl_tif]}
+
+    old_secs = M.collect(proj, ev, viewer=fig)
+    check("an older project's figure, draped from the shared folder, lists its scenes",
+          ids(old_secs, "sentinel2") == [S2_PRE, S2_POST]
+          and ids(old_secs, "planetscope") == ["20990105_200000_10_aaaa"],
+          {k: ids(old_secs, k) for k in old_secs})
+    check("another event's Run in the shared folder stays out",
+          S2_ELSE not in ids(old_secs, "sentinel2"))
+    s2_line = (old_secs.get("sentinel2") or [{}])[0].get("_search")
+    check("another event's shared search.json is not this Run's: the Run's own centre + radius",
+          s2_line == "within 10 km of 60.00000, -140.00000", s2_line)
+    pl_line = (old_secs.get("planetscope") or [{}])[0].get("_search")
+    check("...and a Planet render with no search of its own says n/a", pl_line == NA, pl_line)
+    check("without a figure the shared folder is never read", M.collect(proj, ev) == {})
+    write(os.path.join(shared, "search.json"), dict(other, event_id=ev, lat=LAT, lon=LON))
+    s2_line = (M.collect(proj, ev, viewer=fig).get("sentinel2") or [{}])[0].get("_search")
+    check("a shared search.json that names this event is used",
+          s2_line == "within 15 km of 60.00000, -140.00000, 2099-01-02 to 2099-04-02 (UTC), "
+                     "scenes up to 50% cloud", s2_line)
+
 # ---------------------------------------------------------------- the page
 evil = M._row("sentinel2", NA, scene_id="</script><b>x")
 evil.pop("_section")

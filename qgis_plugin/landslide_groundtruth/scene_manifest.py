@@ -39,6 +39,10 @@ the tables on screen (empty again after a reopen):
     layer's own properties. Their scene_id is the Maxar catalog ID, which other
     archives know, not GEGD's own feature UUID.
 
+A project from before results followed the project folder drapes files from
+the SHARED results folder; for the figure's own S2/Landsat/Planet files that
+folder is read too, but its search.json only when it names the same event.
+
 No QGIS imports, so it is testable on its own.
 """
 import ast
@@ -301,20 +305,58 @@ def _matching(docs, event_id):
     return docs
 
 
-def _optical_rows(results_dir, event_id):
-    """Sentinel-2 / Landsat: each Run's composited scenes."""
+def _dirs(results_dir, sub, extra):
+    """(folder, own) to read one tab's files from: the project's own <sub>, then
+    each other folder the figure's files sit in (own=False)."""
+    own = os.path.join(results_dir, sub) if results_dir else ""
+    out, seen = [], set()
+    for d, is_own in [(own, True)] + [(e, False) for e in extra or ()]:
+        if d and _norm(d) not in seen and os.path.isdir(d):
+            seen.add(_norm(d))
+            out.append((d, is_own))
+    return out
+
+
+def _search_for(search, own, event):
+    """The search.json to describe `event`'s scenes with, or {} for none.
+
+    A folder other than the project's own is the SHARED results folder an older
+    project still drapes from, and its search.json is whichever event searched
+    there last -- trusted only when it names this event."""
+    if own or str((search or {}).get("event_id") or "") == str(event or ""):
+        return search or {}
+    return {}
+
+
+def _optical_rows(results_dir, event_id, extra=()):
+    """Sentinel-2 / Landsat: each Run's composited scenes.
+
+    extra: other qgis_packages folders the figure's files are in -- a project from
+    before results followed the project folder still drapes the Run it made in
+    the shared out/interactive, and its CSV used to come out empty."""
+    rows = []
+    for pkg, own in _dirs(results_dir, "qgis_packages", extra):
+        rows += _optical_pkg_rows(pkg, own, event_id)
+    return rows
+
+
+def _optical_pkg_rows(pkg, own, event_id):
     docs = []
-    for p in sorted(glob.glob(os.path.join(results_dir, "qgis_packages", "*_metadata.json"))):
+    for p in sorted(glob.glob(os.path.join(pkg, "*_metadata.json"))):
         d = _load_json(p)
         if d is not None:
             docs.append((p, d))
     if not docs:
         return []
-    search = _load_json(os.path.join(results_dir, "search.json")) or {}
-    index = _search_index(search)
-    line = _tab_search(search, cloud=True)
+    folder_search = _load_json(os.path.join(os.path.dirname(pkg), "search.json")) or {}
+    index = _search_index(folder_search)  # ids are unique: a hit is this scene, whoever searched
     rows = []
     for _path, meta in _matching(docs, event_id):
+        search = _search_for(folder_search, own, meta.get("event_id"))
+        # no trusted search: the parts the Run itself recorded (no window, no limit)
+        line = (_tab_search(search, cloud=True) if search else
+                _search_line(meta.get("lat"), meta.get("lon"),
+                             meta.get("search_radius_km"), None, None))
         ev = event_id or str(meta.get("event_id") or "")
         layers = [str(x) for x in meta.get("layers") or []]
         for side in ("pre", "post"):
@@ -341,9 +383,17 @@ def _optical_rows(results_dir, event_id):
     return rows
 
 
-def _planet_rows(results_dir, event_id):
-    """PlanetScope: one row per scene in each rendered GeoTIFF."""
-    pdir = os.path.join(results_dir, "planet")
+def _planet_rows(results_dir, event_id, extra=()):
+    """PlanetScope: one row per scene in each rendered GeoTIFF.
+
+    extra: other planet folders the figure's files are in (see _optical_rows)."""
+    rows = []
+    for pdir, own in _dirs(results_dir, "planet", extra):
+        rows += _planet_dir_rows(pdir, own, event_id)
+    return rows
+
+
+def _planet_dir_rows(pdir, own, event_id):
     found = []
     for p in sorted(glob.glob(os.path.join(pdir, "*.tif"))):
         m = _PLANET_RE.match(os.path.basename(p))
@@ -354,8 +404,14 @@ def _planet_rows(results_dir, event_id):
     if event_id and any(f[1] == event_id for f in found):
         found = [f for f in found if f[1] == event_id]
     search = _load_json(os.path.join(pdir, "search.json")) or {}
-    index = _search_index(search)
-    line = _tab_search(search, cloud=True)
+    index = _search_index(search)       # ids are unique: a hit is this scene, whoever searched
+    lines = {}                          # file's event -> its search line
+
+    def line_for(ev):
+        if ev not in lines:
+            s = _search_for(search, own, ev)
+            lines[ev] = _tab_search(s, cloud=True) if s else NA
+        return lines[ev]
     render = _load_json(os.path.join(pdir, "render.json")) or {}
     rscenes = render.get("scenes") or {}
     by_scene = {}                       # (side, id) -> row; a re-tone is the same scene
@@ -377,7 +433,7 @@ def _planet_rows(results_dir, event_id):
             if not date and m:
                 d, t = m.group(1), m.group(2)
                 date = f"{d[:4]}-{d[4:6]}-{d[6:]}T{t[:2]}:{t[2:4]}:{t[4:]}"
-            row = _row("planetscope", line, event_id=event_id or ev, side=_side(side),
+            row = _row("planetscope", line_for(ev), event_id=event_id or ev, side=_side(side),
                        acquired_utc=_acquired(date) if date else NA, scene_id=sid,
                        archive=ARCHIVE_PLANET, dataset="PSScene")
             row["_files"] = [path]
@@ -508,15 +564,26 @@ def collect(results_dir, event_id="", viewer=None, maxar=()):
     row (the loaded Detection's), whatever id a file was written under.
     Rows sort before -> after, then by acquisition time."""
     figure = None
+    extra = {"qgis_packages": [], "planet": []}   # folders the figure's files are in
     if viewer is not None:
-        figure = {_norm(p) for label in ("Before", "After") for p in viewer.get(label) or []}
+        paths = [p for label in ("Before", "After") for p in viewer.get(label) or [] if p]
+        figure = {_norm(p) for p in paths}
+        for p in paths:
+            d = os.path.dirname(p)
+            if os.path.basename(d) in extra:
+                extra[os.path.basename(d)].append(d)
+    if not (results_dir and os.path.isdir(results_dir)):
+        results_dir = ""
     rows = []
-    if results_dir and os.path.isdir(results_dir):
-        for build in (_optical_rows, _planet_rows, _sar_rows):
-            try:
-                rows += build(results_dir, event_id or "")
-            except Exception:           # one tab's odd file never costs the others
-                continue
+    for build, more in ((_optical_rows, extra["qgis_packages"]),
+                        (_planet_rows, extra["planet"]), (_sar_rows, None)):
+        if more is None and not results_dir:
+            continue
+        try:
+            rows += (build(results_dir, event_id or "") if more is None
+                     else build(results_dir, event_id or "", more))
+        except Exception:               # one tab's odd file never costs the others
+            continue
     try:
         rows += _maxar_rows(results_dir, event_id or "", maxar)
     except Exception:
