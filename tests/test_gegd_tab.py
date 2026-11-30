@@ -626,8 +626,9 @@ csv_cfg = v3d._scene_csv([b2], [a2])
 check("the viewer's CSV payload has the Maxar rows, and its search line",
       csv_cfg is not None and "Maxar / WorldView" in csv_cfg["tables"]
       and "Maxar:FinishedFeature" in csv_cfg["csv"]
-      and csv_cfg["name"].endswith("_imagery.csv")
       and any(l.startswith("Maxar / WorldView: within") for l in csv_cfg["searches"]))
+check(f"the CSV is named for the Detection's UTC date ({csv_cfg and csv_cfg['name']})",
+      csv_cfg is not None and csv_cfg["name"] == "2026-08-08_remote_sensing.csv")
 
 print("\n=== table and footprints select each other ===")
 tab._table.selectRow(row31)

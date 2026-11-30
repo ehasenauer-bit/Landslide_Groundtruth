@@ -639,11 +639,11 @@ def search_lines(sections):
     return out
 
 
-def payload(sections, event_id):
-    """The viewer's scene_csv config: {"name" (<event_id>_imagery.csv, the file
-    the button saves), "csv", "n" (scenes), "tables" (the missions in it),
-    "searches" (for imagery_details.txt)}."""
-    stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(event_id or "")).strip("._") or "event"
-    return {"name": stem + "_imagery.csv", "csv": to_csv(sections), "n": count(sections),
+def payload(sections, date):
+    """The viewer's scene_csv config: {"name" (<date>_remote_sensing.csv, the file
+    the button saves; date is the event's, YYYY-MM-DD), "csv", "n" (scenes),
+    "tables" (the missions in it), "searches" (for imagery_details.txt)}."""
+    stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(date or "")).strip("._") or "event"
+    return {"name": stem + "_remote_sensing.csv", "csv": to_csv(sections), "n": count(sections),
             "tables": [t for k, t in SECTIONS if k in sections],
             "searches": search_lines(sections)}

@@ -417,7 +417,7 @@ _VIEWER_JS = r'''
 
   // ---------- metadata CSV: the figure's scenes, plus every SAR scene ----------
   // CFG.scene_csv is built by the plugin at export time (scene_manifest.py): one
-  // CSV, <event_id>_imagery.csv, six columns, rows grouped by mission. Wired
+  // CSV, <event date>_remote_sensing.csv, six columns, rows grouped by mission. Wired
   // before WebGL starts, so the table still saves where the 3D view cannot run.
   (function () {
     var b = document.getElementById("csvBtn"), S = CFG.scene_csv;
@@ -433,7 +433,7 @@ _VIEWER_JS = r'''
       // The BOM is for Excel, which otherwise reads this UTF-8 as Latin-1.
       var blob = new Blob(["\ufeff" + S.csv], {type: "text/csv;charset=utf-8"});
       var a = document.createElement("a");
-      a.href = URL.createObjectURL(blob); a.download = S.name || "imagery.csv";
+      a.href = URL.createObjectURL(blob); a.download = S.name || "remote_sensing.csv";
       document.body.appendChild(a); a.click();
       setTimeout(function () { document.body.removeChild(a); URL.revokeObjectURL(a.href); }, 1500);
     };

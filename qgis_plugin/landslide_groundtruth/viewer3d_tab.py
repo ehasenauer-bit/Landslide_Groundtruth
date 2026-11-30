@@ -2363,11 +2363,23 @@ class Viewer3DTab(QWidget):
             return ""
         return self._thumb_uri(img)
 
+    def _event_date(self):
+        """The event's UTC date, YYYY-MM-DD: the loaded Detection's origin time,
+        else this tab's event time; "" when neither can be read."""
+        det = getattr(self.dock, "detection", None)
+        t = getattr(det, "origin_utc", None) if det is not None else None
+        if t is not None:
+            return t.strftime("%Y-%m-%d")
+        try:
+            return self.dt_edit.dateTime().toString("yyyy-MM-dd")
+        except (AttributeError, RuntimeError):
+            return ""
+
     def _scene_csv(self, before, after):
         """The page's scene tables (see scene_manifest.payload): the figure's
         scenes plus every downloaded SAR scene, in one CSV for a reader outside
-        this project, named <event_id>_imagery.csv, and how each source was
-        searched (for imagery_details.txt). None on any failure -- the viewer
+        this project, named <event date>_remote_sensing.csv, and how each source
+        was searched (for imagery_details.txt). None on any failure -- the viewer
         still exports, just with its CSV button greyed out."""
         from . import scene_manifest as sm
         try:
@@ -2380,12 +2392,7 @@ class Viewer3DTab(QWidget):
             sections = sm.collect(self.dock.results_dir(), event_id,
                                   viewer={"Before": paths(before), "After": paths(after)},
                                   maxar=self._maxar_streams(before, after))
-            if event_id:
-                stem = event_id
-            else:                       # no Detection loaded: the page's own name
-                stem = self._viewer_stem()
-                stem = stem[:-3] if stem.endswith("_3d") else stem
-            cfg = sm.payload(sections, stem)
+            cfg = sm.payload(sections, self._event_date())
         except Exception as e:
             self._log(f"Metadata CSV skipped ({type(e).__name__}: {e}).")
             return None
