@@ -408,6 +408,27 @@ with tempfile.TemporaryDirectory() as root:
           s2_line == "within 15 km of 60.00000, -140.00000, 2099-01-02 to 2099-04-02 (UTC), "
                      "scenes up to 50% cloud", s2_line)
 
+    # A Run started from the command line with a relative --out records its layers
+    # relative to wherever it ran ('out/interactive/qgis_packages/x.tif'). Inside QGIS
+    # the working directory is '/', so they matched no figure and the CSV came out
+    # empty (Knik-Barry, 2026-11-30). Run from '/' here too, as QGIS does.
+    rel_ev = "event_990301_1200"
+    S2_REL = "S2A_MSIL2A_20990301T213529_R086_T05VPG_20990301T233244"
+    rel_tif = os.path.join(pkg, f"{rel_ev}_pre_2099-03-01_highlight.tif")
+    write(os.path.join(pkg, f"{rel_ev}_metadata.json"), {
+        "event_id": rel_ev, "sensor": "s2", "lat": LAT, "lon": LON, "search_radius_km": R,
+        "pre_scenes": [S2_REL], "post_scenes": [], "pre_dates": ["2099-03-01"],
+        "layers": ["out/interactive/qgis_packages/" + os.path.basename(rel_tif)]})
+    here = os.getcwd()
+    os.chdir("/")
+    try:
+        rel_secs = M.collect(proj, "20990301_1200", viewer={"Before": [rel_tif], "After": []})
+    finally:
+        os.chdir(here)
+    check("a Run that recorded relative layer paths is read beside its metadata.json, "
+          "whatever the working directory", ids(rel_secs, "sentinel2") == [S2_REL],
+          {k: ids(rel_secs, k) for k in rel_secs})
+
 # ---------------------------------------------------------------- the page
 evil = M._row("sentinel2", NA, scene_id="</script><b>x")
 evil.pop("_section")

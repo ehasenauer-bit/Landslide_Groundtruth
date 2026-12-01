@@ -104,6 +104,18 @@ def _norm(path):
     return os.path.normcase(os.path.abspath(path)) if path else ""
 
 
+def _in_folder(folder, path):
+    """A file path a run recorded in its own JSON, made absolute. A run started from
+    the command line with a relative --out writes 'out/interactive/qgis_packages/x.tif',
+    relative to wherever it ran; inside QGIS the working directory is '/', so _norm
+    resolved that to '/out/...' and the figure's file matched nothing (Knik-Barry,
+    2026-11-30). The file sits beside the JSON that lists it: read it there."""
+    path = str(path or "")
+    if not path or os.path.isabs(path):
+        return path
+    return os.path.join(folder, os.path.basename(path))
+
+
 def _search_index(search):
     """{scene id: (side, candidate)} over a tab's search.json."""
     out = {}
@@ -358,7 +370,7 @@ def _optical_pkg_rows(pkg, own, event_id):
                 _search_line(meta.get("lat"), meta.get("lon"),
                              meta.get("search_radius_km"), None, None))
         ev = event_id or str(meta.get("event_id") or "")
-        layers = [str(x) for x in meta.get("layers") or []]
+        layers = [_in_folder(pkg, x) for x in meta.get("layers") or []]
         for side in ("pre", "post"):
             ids = [str(x) for x in meta.get(f"{side}_scenes") or []]
             dates = list(meta.get(f"{side}_dates") or [])
@@ -418,7 +430,7 @@ def _planet_dir_rows(pdir, own, event_id):
     for path, ev, side, tag in found:
         if tag in index:
             ids = [tag]
-        elif _norm(render.get(side)) == _norm(path) and rscenes.get(side):
+        elif _norm(_in_folder(pdir, render.get(side))) == _norm(path) and rscenes.get(side):
             ids = [str(x) for x in rscenes[side]]
         else:
             ids = [tag]                 # a hashed multi-scene name render.json no longer knows
