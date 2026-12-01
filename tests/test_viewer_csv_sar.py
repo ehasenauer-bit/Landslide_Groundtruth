@@ -10,6 +10,7 @@ cover the figure's centre) -- a same-named file may since hold another place.
 
 Synthetic GeoTIFFs only (the repo is public).
 """
+import json
 import os
 import sys
 import tempfile
@@ -135,6 +136,36 @@ with tempfile.TemporaryDirectory() as root:
     check("the CSV lists the event's two S1 scenes and no other SAR",
           s1 == [("before", "2099-01-08"), ("after", "2099-01-20")]
           and "sar_nisar" not in secs, secs)
+
+    # another event's search in the shared folder lends the id of the one frame
+    # covering a whole file (Mt. Logan, 2026-12-01); the 3D tab measures the files
+    box = Viewer3DTab._raster_lonlat_box(amp)
+    check("a SAR file's lon/lat extent holds the figure's centre",
+          box is not None and box[0] < WHERE[0] < box[2] and box[1] < WHERE[1] < box[3], box)
+    check("...and an unreadable file has none",
+          Viewer3DTab._raster_lonlat_box(os.path.join(sar, "missing.tif")) is None)
+    S1_08 = "S1A_IW_GRDH_1SDV_20990108T030000_20990108T030025_012345_00ABCD_rtc"
+
+    def frame(minx, miny, maxx, maxy):
+        return {"id": S1_08, "date": "2099-01-08T03:00:00", "orbit_state": "descending",
+                "relative_orbit": 160, "source": "Sentinel-1", "geometry": {
+                    "type": "Polygon", "coordinates": [[[minx, miny], [maxx, miny],
+                                                        [maxx, maxy], [minx, maxy],
+                                                        [minx, miny]]]}}
+
+    def lent(fr):
+        with open(os.path.join(sar, "search.json"), "w") as f:
+            json.dump({"event_id": "AK2099-0303", "datetime_utc": "2099-03-05T00:00:00",
+                       "pre": [fr], "post": []}, f)
+        secs = M.collect(proj, Det.event_id, layers=[amp],
+                         extents={amp: Viewer3DTab._raster_lonlat_box(amp)})
+        return [r["scene_id"] for r in secs.get("sar_sentinel1", [])]
+
+    check("the frame covering the whole file lends its id",
+          lent(frame(box[0] - 1, box[1] - 1, box[2] + 1, box[3] + 1)) == [S1_08])
+    check("a frame stopping inside the file, past the centre, does not",
+          lent(frame(box[0] - 1, box[1] - 1, box[2] + 1, (WHERE[1] + box[3]) / 2))
+          == [M.NA])
     QgsProject.instance().removeAllMapLayers()
 
 print()

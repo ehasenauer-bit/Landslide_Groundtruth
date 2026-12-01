@@ -2397,10 +2397,17 @@ class Viewer3DTab(QWidget):
             def paths(layers):
                 return [l.source().split("|")[0] for l in layers]
 
+            used = self._used_files(before, after, where)
+            # a shared SAR file's lon/lat extent: its scene id may come from
+            # another event's search, from the one frame covering all of it
+            sar = [p for p in used
+                   if os.path.basename(os.path.dirname(p)) in ("amplitude", "change")
+                   and os.path.basename(os.path.dirname(os.path.dirname(p))) == "sar"]
             sections = sm.collect(self.dock.results_dir(), event_id,
                                   viewer={"Before": paths(before), "After": paths(after)},
                                   maxar=self._maxar_streams(before, after),
-                                  layers=self._used_files(before, after, where))
+                                  layers=used,
+                                  extents={p: self._raster_lonlat_box(p) for p in sar})
             cfg = sm.payload(sections, self._csv_event_id(event_id))
         except Exception as e:
             self._log(f"Metadata CSV skipped ({type(e).__name__}: {e}).")
@@ -2512,6 +2519,31 @@ class Viewer3DTab(QWidget):
         xs = (gt[0], gt[0] + gt[1] * w + gt[2] * h)
         ys = (gt[3], gt[3] + gt[4] * w + gt[5] * h)
         return min(xs) <= pt.x() <= max(xs) and min(ys) <= pt.y() <= max(ys)
+
+    @staticmethod
+    def _raster_lonlat_box(path):
+        """(minx, miny, maxx, maxy) of the GeoTIFF in lon/lat (its edges
+        densified), or None when it cannot be read."""
+        from osgeo import gdal
+        try:
+            ds = gdal.Open(path)
+            if ds is None:
+                return None
+            gt, w, h = ds.GetGeoTransform(), ds.RasterXSize, ds.RasterYSize
+            crs = QgsCoordinateReferenceSystem.fromWkt(ds.GetProjection())
+            ds = None
+            if not crs.isValid():
+                return None
+            xs = (gt[0], gt[0] + gt[1] * w + gt[2] * h)
+            ys = (gt[3], gt[3] + gt[4] * w + gt[5] * h)
+            r = QgsCoordinateTransform(crs, QgsCoordinateReferenceSystem("EPSG:4326"),
+                                       QgsProject.instance()).transformBoundingBox(
+                QgsRectangle(min(xs), min(ys), max(xs), max(ys)))
+        except Exception:
+            return None
+        if r.isEmpty() or not r.isFinite():
+            return None
+        return (r.xMinimum(), r.yMinimum(), r.xMaximum(), r.yMaximum())
 
     def _maxar_streams(self, before, after):
         """The Maxar strips streamed into this project, for scene_manifest:

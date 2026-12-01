@@ -518,6 +518,48 @@ with tempfile.TemporaryDirectory() as root:
     check("every SAR row carries the Detection's event id",
           all(r["event_id"] == ev for k in ("sar_sentinel1", "sar_nisar")
               for r in used.get(k, [])))
+
+    # Mt. Logan, 2026-12-01: the shared search was another event's, nearby. A
+    # frame is the same frame whoever searched it, so the one covering a whole
+    # file lends that file its id (but nothing else). Holding the figure's
+    # centre is not enough: Logan's t123 frame stopped 2 km short of the scar,
+    # and its files came from the frame north of it, which that search lacked.
+    S1_20 = "S1A_IW_GRDH_1SDV_20990120T030000_20990120T030025_012520_00AC00_rtc"
+    s1_20 = {"id": S1_20, "date": "2099-01-20T03:00:00", "orbit_state": "descending",
+             "relative_orbit": 160, "source": "Sentinel-1", "geometry": full}
+
+    def foreign(*frames):                           # another event searched last
+        write(os.path.join(sar, "search.json"), dict(sar_search, pre=list(frames)))
+
+    foreign(sar_search["pre"][0], s1_20)            # 01-20 is 'pre' to ITS event (03-05)
+    amp20 = write(os.path.join(sar, "amplitude", "S1_2099-01-20_desc_t160_VV_20m.tif"), "x")
+    on_box = {p: BOX for p in (lr, amp, amp20)}     # each file's lon/lat extent
+
+    def s1(layers, extents=on_box):
+        return sar_rows(M.collect(proj, ev, layers=layers, extents=extents), "sar_sentinel1")
+
+    lent = M.collect(proj, ev, viewer=fig, layers=[lr, amp], extents=on_box)
+    check("another event's search lends the id of the frame covering the whole file",
+          sar_rows(lent, "sar_sentinel1") == [("before", "2099-01-08", S1_08),
+                                              ("after", "2099-01-20", S1_20)],
+          sar_rows(lent, "sar_sentinel1"))
+    check("...but not its search line or its event id",
+          all(r["_search"] == NA and r["event_id"] == ev
+              for r in lent.get("sar_sentinel1", [])))
+    check("...nor its side: an amplitude after this event is 'after', whatever that "
+          "search called it", s1([amp20]) == [("after", "2099-01-20", S1_20)], s1([amp20]))
+    check("without the files' extents nothing is lent", s1([amp], {}) == [
+        ("before", "2099-01-08", NA)])
+    check("a frame elsewhere lends nothing",
+          s1([amp], {amp: (MINX + 5, MINY, MAXX + 5, MAXY)}) == [("before", "2099-01-08", NA)])
+    most = box_poly(MINX - 1, MINY - 1, MAXX - 0.1 * (MAXX - MINX), MAXY + 1)
+    foreign(dict(sar_search["pre"][0], geometry=most))
+    check("a frame holding the centre but not the whole file lends nothing (Logan's t123)",
+          s1([amp]) == [("before", "2099-01-08", NA)], s1([amp]))
+    foreign(sar_search["pre"][0], dict(sar_search["pre"][0], id=S1_08[:-4] + "_twin_rtc"))
+    check("two frames of one pass that both cover it: no guess",
+          s1([amp]) == [("before", "2099-01-08", NA)], s1([amp]))
+    os.remove(amp20)
     write(os.path.join(sar, "search.json"), dict(sar_search, event_id=ev))
     trusted = M.collect(proj, ev, viewer=fig, layers=[lr, amp])
     check("a shared search.json that names this event gives the scene id, once",

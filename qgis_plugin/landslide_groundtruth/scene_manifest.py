@@ -39,7 +39,9 @@ the tables on screen (empty again after a reopen):
     maps in sar/change name their scenes' dates and tracks (S1_change_log-ratio_
     2026-07-28_to_2026-08-21_t160_VV_...): a project whose amplitudes are gone
     (older ones never saved them, and the shared folder overwrites them) still
-    lists each dated scene, its id from the search when that search is its own.
+    lists each dated scene, its id from the search when that search is its own,
+    or from another event's search only for the one frame whose footprint
+    covers the whole file (radar frames are fixed, whoever searched them).
   * Maxar -- streamed, never written to disk: the plugin names the streamed
     strips (viewer3d_tab._maxar_streams); their records come from the Maxar
     tab's cached searches, gegd/<event>/search.json, else from the stream
@@ -48,7 +50,8 @@ the tables on screen (empty again after a reopen):
 
 A project from before results followed the project folder drapes files from
 the SHARED results folder, which mixes every event: there only the files the
-caller names count, and a search.json only when it names the same event.
+caller names count, and a search.json only when it names the same event (a
+SAR one also lends the id of the one frame that covers a whole file).
 
 No QGIS imports, so it is testable on its own.
 """
@@ -477,19 +480,24 @@ def _event_day(event_id):
     return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else ""
 
 
-def _sar_rows(results_dir, event_id, extra=()):
+LEND_MIN_PCT = 99.0   # how much of a SAR file another event's frame must cover
+
+
+def _sar_rows(results_dir, event_id, extra=(), extents=None):
     """SAR: one row per saved amplitude GeoTIFF (one scene each), and one per
     dated scene a change map names.
 
     extra: other sar folders the caller's files are in (the shared one, for a
-    project from before results followed the project folder)."""
+    project from before results followed the project folder). extents:
+    {_norm(path): (minx, miny, maxx, maxy) lon/lat} of those files, to borrow
+    ids from another event's search."""
     rows = []
     for sdir, own in _dirs(results_dir, "sar", extra):
-        rows += _sar_dir_rows(sdir, own, event_id)
+        rows += _sar_dir_rows(sdir, own, event_id, extents)
     return rows
 
 
-def _sar_dir_rows(sdir, own, event_id):
+def _sar_dir_rows(sdir, own, event_id, extents=None):
     amps, changes = [], []
     for p in sorted(glob.glob(os.path.join(sdir, "amplitude", "*.tif"))):
         m = _SAR_RE.match(os.path.basename(p))
@@ -505,20 +513,36 @@ def _sar_dir_rows(sdir, own, event_id):
     # the loaded detection names them; the search's own id is often a datetime
     # one from before the detection was loaded. A shared sar/search.json is
     # whichever event searched there last: trusted only when it names this one.
-    search = _search_for(_load_json(os.path.join(sdir, "search.json")) or {}, own, event_id)
+    raw = _load_json(os.path.join(sdir, "search.json")) or {}
+    search = _search_for(raw, own, event_id)
+    # Another event's search can still name this event's scenes: a radar frame
+    # is the same frame whoever searched it, so the one frame of the pass that
+    # covers the whole file is its scene. Covering the figure's centre is not
+    # enough: at Mt. Logan (2026-12-01; the shared search was an event's ~45 km
+    # south) the t123 frame stops 2 km short of the scar and its files came from
+    # the frame north of it, which that search never listed. Only the ids are
+    # borrowed -- not its sides (dated from ITS event), search line or event id.
+    extents = {_norm(p): b for p, b in (extents or {}).items() if b}
+    foreign = not search and bool(raw) and bool(extents)
     box = aoi_box(search)
     ev = str(event_id or search.get("event_id") or "")
     event_day = str(search.get("datetime_utc") or "")[:10] or _event_day(event_id)
     line = _tab_search(search, cloud=False)
     cands = [(side, c) for side in ("pre", "post")
-             for c in search.get(side) or [] if isinstance(c, dict)]
+             for c in (raw if foreign else search).get(side) or [] if isinstance(c, dict)]
 
-    def find(tag, date, orbit, tracks):
+    def find(tag, date, orbit, tracks, path):
         hits = [(side, c) for side, c in cands
                 if (tag == "NISAR") == (c.get("source") == "NISAR")
                 and (c.get("date") or "")[:10] == date
                 and (not orbit or (c.get("orbit_state") or "")[:4] == orbit)
                 and str(c.get("relative_orbit")) in tracks]
+        if foreign:
+            file_box = extents.get(_norm(path))
+            hits = [h for h in hits if file_box
+                    and (coverage_pct(h[1], file_box) or 0.0) >= LEND_MIN_PCT]
+            # none: the file is another frame; two: it could be either
+            return ("", hits[0][1]) if len(hits) == 1 else ("", {})
         if not hits:
             return "", {}
         # Two frames of one pass can both match; the file is clipped to the
@@ -542,8 +566,8 @@ def _sar_dir_rows(sdir, own, event_id):
     for path, m in amps:
         tag, date, orbit, track = (m.group("tag"), m.group("date"), m.group("orbit"),
                                    m.group("track"))
-        side, c = find(tag, date, orbit, {track})
-        if not c:
+        side, c = find(tag, date, orbit, {track}, path)
+        if not side:                    # this event's own search did not date it
             side = ""
             if event_day and date != "undated":
                 side = "pre" if date < event_day else ("post" if date > event_day else "")
@@ -557,7 +581,7 @@ def _sar_dir_rows(sdir, own, event_id):
             date = m.group(side)
             if not date:                # '3xpre': the name does not date its pre scenes
                 continue
-            _s, c = find(tag, date, orbit, tracks)
+            _s, c = find(tag, date, orbit, tracks, path)
             rows.append(row(tag, side, c.get("date") or date, c, path))
     return rows
 
@@ -616,7 +640,7 @@ def _maxar_rows(results_dir, event_id, streams):
 
 # ---------------------------------------------------------------- together
 
-def collect(results_dir, event_id="", viewer=None, maxar=(), layers=None):
+def collect(results_dir, event_id="", viewer=None, maxar=(), layers=None, extents=None):
     """{section key: [rows]} in SECTIONS order; tables with no rows are left out.
 
     Each row is COLUMNS plus "_search", the line saying how its source was
@@ -633,6 +657,9 @@ def collect(results_dir, event_id="", viewer=None, maxar=(), layers=None):
     the layer's landslide/gegd_* values -- event_id, acq_utc, catalog_id -- the
     fallback when no cached search knows the strip). event_id: stamped on every
     row (the loaded Detection's), whatever id a file was written under.
+    extents: {path: (minx, miny, maxx, maxy) in lon/lat} of the shared SAR
+    files; one whose search was another event's takes the id of the one frame
+    there covering all of it.
     Rows sort before -> after, then by acquisition time."""
     named = [p for label in ("Before", "After") for p in (viewer or {}).get(label) or [] if p]
     named += [p for p in layers or () if p]
@@ -648,8 +675,11 @@ def collect(results_dir, event_id="", viewer=None, maxar=(), layers=None):
     if not (results_dir and os.path.isdir(results_dir)):
         results_dir = ""
     rows = []
+    def sar(results_dir, event_id, more):
+        return _sar_rows(results_dir, event_id, more, extents)
+
     for build, more in ((_optical_rows, extra["qgis_packages"]),
-                        (_planet_rows, extra["planet"]), (_sar_rows, extra["sar"])):
+                        (_planet_rows, extra["planet"]), (sar, extra["sar"])):
         try:
             rows += build(results_dir, event_id or "", more)
         except Exception:               # one tab's odd file never costs the others
