@@ -35,6 +35,7 @@ from .task import PipelineTask
 from . import coord_paste
 from . import hdr_render
 from . import layer_group as lg
+from . import provenance
 from .flow_layout import FlowRow
 from .step_box import HelpToggle, advanced_box, step_box, tinted
 from .table_fit import bound_height, fit_rows
@@ -2993,13 +2994,20 @@ class LandslideDock(QgsDockWidget):
             return
         scenes = []
         off_point = 0
+        # what each preview layer shows, by its label (_tag_preview): a preview reads
+        # a temp file or a stream, so its layer is the only place that can say
+        from . import scene_manifest as sm
+        line = sm._tab_search(self._search_result, cloud=True) if self._search_result else ""
+        self._preview_records = {}
         for side, c, why in picks:
             date = (c.get("date") or "")[:10]
             short = "S2" if c.get("source") == "Sentinel-2" else "Landsat"
             if not self._covers_event(c):
                 off_point += 1
-            scenes.append((f"{short} {side} {date}".strip(), c["id"],
-                           c.get("cog_url"), c.get("source"), why))
+            label = f"{short} {side} {date}".strip()
+            scenes.append((label, c["id"], c.get("cog_url"), c.get("source"), why))
+            self._preview_records.setdefault(label, []).append(
+                provenance.from_candidate(c, side, line))
         self._append_log(
             f"Preview on map: rendering true colour over the AOI for {len(scenes)} "
             f"scene(s) (Sentinel-2: HDR curve; Landsat: Highlight Optimized Natural "
@@ -3116,6 +3124,7 @@ class LandslideDock(QgsDockWidget):
                     return
                 lyr = QgsRasterLayer(path, label)
                 if lyr.isValid():
+                    self._tag_preview(lyr, label)
                     lg.add_to_group(lyr, "Imagery preview")
                     self._preview_added.append(lyr)
                     self._preview_tmpfiles.append(path)   # unlinked on next clear
@@ -3175,6 +3184,7 @@ class LandslideDock(QgsDockWidget):
                 dst = None
                 lyr = QgsRasterLayer(out, label)
                 if lyr.isValid():
+                    self._tag_preview(lyr, label)
                     lg.add_to_group(lyr, "Imagery preview")
                     self._preview_added.append(lyr)
                     self._preview_tmpfiles.append(out)
@@ -3236,9 +3246,14 @@ class LandslideDock(QgsDockWidget):
             self._preview_failed.append(label)
             self._append_log(f"  layer would not open for {label}")
             return
+        self._tag_preview(lyr, label)
         lg.add_to_group(lyr, "Imagery preview")
         self._preview_added.append(lyr)
         self._append_log(f"  loaded {label} (streamed)")
+
+    def _tag_preview(self, lyr, label):
+        """Record on a preview layer which scene it shows (set in _render_picks)."""
+        provenance.set_layer(lyr, (getattr(self, "_preview_records", None) or {}).get(label))
 
     def _tune_gdal_for_cog(self):
         """One-time GDAL tweaks so /vsicurl COG reads stay fast (skip directory
@@ -3458,6 +3473,26 @@ class LandslideDock(QgsDockWidget):
         renderer.setClassificationMax(0.0)
         lyr.setRenderer(renderer)
 
+    def _run_scenes(self, result):
+        """{"pre": [scene, ...], "post": [...]}: the scenes a Run composited (its
+        result names them), timed and described from the search they were picked
+        from (provenance.scene)."""
+        from . import scene_manifest as sm
+        search = self._search_result or sm._load_json(
+            os.path.join(self.results_dir(), "search.json")) or {}
+        line = sm._tab_search(search, cloud=True) if search else ""
+        source = {"landsat": "Landsat", "planet": "PlanetScope"}.get(result.get("sensor"), "")
+        out = {}
+        for side in ("pre", "post"):
+            dates = list(result.get(f"{side}_dates") or [])
+            out[side] = []
+            for i, sid in enumerate(str(x) for x in result.get(f"{side}_scenes") or []):
+                c = provenance.candidate(search, sid)
+                when = c.get("date") or (dates[i] if i < len(dates) else "")
+                out[side].append(provenance.scene(sid, side, when, search=line if c else "",
+                                                  source=source))
+        return out
+
     def _load_layers(self, layers, result):
         # Each Run opens its OWN folder — "S2 7-20/7-21 20km", or "… (2)" if that
         # event's folder already exists — so a new run never merges into a previous
@@ -3470,10 +3505,20 @@ class LandslideDock(QgsDockWidget):
         run_group = None                 # opened on the first valid layer (never if empty)
         subs = {}                        # product tag -> its subfolder within this run
         added = []
+        scenes = self._run_scenes(result)
         for path in layers:
             name = os.path.splitext(os.path.basename(path))[0]
             if path.endswith(".tif"):
+                # Which scenes each GeoTIFF shows, in the file and on its layer: the
+                # <event>_metadata.json beside it is rewritten by the next Run of the
+                # same event, and then nothing named this one's scenes any more
+                # (provenance.py). A change product (dNDSI...) shows both sides.
+                base = os.path.basename(path)
+                rec = (scenes["pre"] if "_pre_" in base else scenes["post"] if "_post_" in base
+                       else scenes["pre"] + scenes["post"])
+                provenance.stamp(path, rec)
                 lyr = QgsRasterLayer(path, name)
+                provenance.set_layer(lyr, rec)
             elif path.endswith(".gpkg"):
                 lyr = QgsVectorLayer(path, name, "ogr")
             else:

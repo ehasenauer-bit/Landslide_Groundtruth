@@ -74,6 +74,7 @@ class Dock:
 
 class Tab:                            # just enough of the tab for _used_files
     _used_files = Viewer3DTab._used_files
+    _own_results_dir = Viewer3DTab._own_results_dir
     _event_day = Viewer3DTab._event_day
     _event_sar = Viewer3DTab._event_sar
     _raster_covers = staticmethod(Viewer3DTab._raster_covers)
@@ -108,6 +109,8 @@ with tempfile.TemporaryDirectory() as root:
               *HERE)
 
     tab = Tab(proj)
+    # a saved project: its folder is its own (an unsaved one has none, below)
+    QgsProject.instance().setFileName(os.path.join(proj, "project.qgz"))
     picked = tab._event_sar(sar, WHERE, date(2099, 1, 15))
     names = sorted(os.path.basename(p) for p in picked)
     check("this event's change maps and amplitude: dates fit and the raster covers the slide",
@@ -130,6 +133,15 @@ with tempfile.TemporaryDirectory() as root:
     own = Tab(shared)                 # a project whose own folder IS that one
     check("a project's own sar/ is not treated as a shared one",
           not any(os.sep + "sar" + os.sep in p for p in own._used_files([lyr], [], WHERE)))
+    # ...but an UNSAVED project's results go to the shared folder, which is not its
+    # own: read whole, its CSV listed every event there (196 scenes, 2026-12-01)
+    QgsProject.instance().setFileName("")
+    check("an unsaved project has no folder of its own", own._own_results_dir() == "")
+    picked_unsaved = set(own._used_files([lyr], [], WHERE))
+    check("… so the shared SAR it writes to is filtered to this event, like any shared one",
+          {lr, mt, amp} <= picked_unsaved and not {later, before_ev, far_amp, moved}
+          & picked_unsaved)
+    QgsProject.instance().setFileName(os.path.join(proj, "project.qgz"))
 
     secs = M.collect(proj, Det.event_id, viewer={"Before": [pre], "After": []}, layers=used)
     s1 = [(r["side"], r["acquired_utc"][:10]) for r in secs.get("sar_sentinel1", [])]

@@ -21,6 +21,13 @@ files outside that folder, the scenes behind the files the caller names: the
 figure's, every layer in the project, and the shared-folder SAR it found for
 this event. A change product (dNDSI, a SAR log-ratio) uses both its scenes.
 
+Since 2026-12-01 each tab RECORDS which scenes a layer or GeoTIFF shows, where it
+makes it (provenance.py: the layer's landslide/scenes property, the file's
+LANDSLIDE_SCENES item), and the caller passes those records in; they are read
+first. Everything below is the fallback for what was made before then -- the
+audit that day found every gap was a layer this reading could not see (a
+streamed preview, a renamed file, a run record a re-run overwrote).
+
 One CSV, rows grouped by mission (Sentinel-2, Landsat, PlanetScope, Maxar /
 WorldView, SAR Sentinel-1, SAR NISAR); the dataset column says which. (It was
 one CSV per mission in a ZIP until the columns became the same for all of them,
@@ -53,7 +60,8 @@ the SHARED results folder, which mixes every event: there only the files the
 caller names count, and a search.json only when it names the same event (a
 SAR one also lends the id of the one frame that covers a whole file).
 
-No QGIS imports, so it is testable on its own.
+No QGIS imports, so it is testable on its own (GDAL only to read a GeoTIFF's
+record, and only when there is one to read).
 """
 import ast
 import csv
@@ -65,8 +73,13 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 
+try:
+    from . import provenance as prov
+except ImportError:                      # imported as a top-level module
+    import provenance as prov
+
 __all__ = ["SECTIONS", "COLUMNS", "NA", "collect", "to_csv", "search_lines", "payload",
-           "aoi_box", "coverage_pct"]
+           "aoi_box", "coverage_pct", "layer_name_scenes", "maxar_delivery_scenes"]
 
 NA = "n/a"          # the project never recorded it
 
@@ -83,14 +96,25 @@ SECTIONS = (
 )
 _TITLES = dict(SECTIONS)
 
-ARCHIVE_MPC = "Microsoft Planetary Computer"
-ARCHIVE_PLANET = "Planet Labs"
-ARCHIVE_GEGD = "NGA GEGD Pro"
-ARCHIVE_ASF = "NASA ASF DAAC"
+ARCHIVE_MPC = prov.ARCHIVE_MPC
+ARCHIVE_PLANET = prov.ARCHIVE_PLANET
+ARCHIVE_GEGD = prov.ARCHIVE_GEGD
+ARCHIVE_ASF = prov.ARCHIVE_ASF
 
-# <event>_<side>_<scene tag>_planet_<tone>[_toa].tif  (run_single._write_render_json)
+# <event>_<side>[_<scene tag>]_planet_<tone>[_toa].tif  (run_single._write_render_json;
+# renders from before the scene tag, e.g. event_260818_1022_post_planet_hdr.tif, have none)
 _PLANET_RE = re.compile(
-    r"^(?P<event>.+?)_(?P<side>pre|post)_(?P<tag>.+)_planet_[a-z]+(?:_toa)?\.tif$")
+    r"^(?P<event>.+?)_(?P<side>pre|post)_(?:(?P<tag>.+)_)?planet_[a-z]+(?:_toa)?\.tif$")
+# <event>_dbright_<pre tag>_vs_<post tag>[_toa].tif -- made from both renders
+_PLANET_DB_RE = re.compile(
+    r"^(?P<event>.+?)_dbright_(?P<pre>.+)_vs_(?P<post>.+?)(?:_toa)?\.tif$")
+# a Run's GeoTIFF: <event>_<pre|post>_<date>[_to_<date>]_<style>.tif, and its change
+# products <event>_<dndsi|dbright|dndvi>_<pre date(s)>_vs_<post date>.tif
+_RUN_FILE_RE = re.compile(
+    r"_(?P<side>pre|post)_(?P<d1>\d{4}-\d{2}-\d{2})(?:_to_(?P<d2>\d{4}-\d{2}-\d{2}))?_")
+_RUN_CHANGE_RE = re.compile(
+    r"_(?:dndsi|dbright|dndvi)_(?P<p1>\d{4}-\d{2}-\d{2})(?:_to_(?P<p2>\d{4}-\d{2}-\d{2}))?"
+    r"_vs_(?P<q>\d{4}-\d{2}-\d{2})")
 # <S1|NISAR>_<date>_<orbit>_t<track>_<pol>_<res>m.tif  (sar_tab._amp_save_path)
 _SAR_RE = re.compile(
     r"^(?P<tag>S1|NISAR)_(?P<date>\d{4}-\d{2}-\d{2}|undated)_(?P<orbit>[a-z]+)"
@@ -431,6 +455,11 @@ def _planet_dir_rows(pdir, own, event_id):
         m = _PLANET_RE.match(os.path.basename(p))
         if m:
             found.append((p, m.group("event"), m.group("side"), m.group("tag")))
+            continue
+        m = _PLANET_DB_RE.match(os.path.basename(p))
+        if m:                           # dBrightness: both of its renders' scenes
+            found.append((p, m.group("event"), "pre", m.group("pre")))
+            found.append((p, m.group("event"), "post", m.group("post")))
     if not found:
         return []
     if event_id and any(f[1] == event_id for f in found):
@@ -448,12 +477,18 @@ def _planet_dir_rows(pdir, own, event_id):
     rscenes = render.get("scenes") or {}
     by_scene = {}                       # (side, id) -> row; a re-tone is the same scene
     for path, ev, side, tag in found:
-        if tag in index:
+        rendered = {_norm(_in_folder(pdir, render.get(k))) for k in (side, "dbright")
+                    if render.get(k)}
+        if tag and tag in index:
             ids = [tag]
-        elif _norm(_in_folder(pdir, render.get(side))) == _norm(path) and rscenes.get(side):
+        elif _norm(path) in rendered and rscenes.get(side):
             ids = [str(x) for x in rscenes[side]]
+        elif tag and prov.planet_time(tag):
+            ids = [tag]                 # a scene ID no search lists any more
         else:
-            ids = [tag]                 # a hashed multi-scene name render.json no longer knows
+            ids = []                    # a hash, or no tag at all, that render.json no
+                                        # longer resolves: the file's own record, if any,
+                                        # is read later (collect's leftovers)
         for sid in ids:
             key = (side, sid)
             if key in by_scene:
@@ -638,9 +673,206 @@ def _maxar_rows(results_dir, event_id, streams):
     return rows
 
 
+# ---------------------------------------------------------------- records
+
+def _record_rows(records, event_id):
+    """Rows from what layers and files RECORD they show (provenance.py), keyed by
+    the file or layer they came from. A scene known only by its date (a layer from
+    before records, read by its name) has scene_id n/a."""
+    rows = []
+    for key, scenes in (records or {}).items():
+        for s in scenes or ():
+            sec = prov.section_of(s.get("dataset"), s.get("archive"))
+            if not sec:
+                continue
+            row = _row(sec, s.get("search") or NA, event_id=event_id, side=_side(s.get("side")),
+                       acquired_utc=_acquired(s.get("acquired")) if s.get("acquired") else NA,
+                       scene_id=s.get("id"), archive=s.get("archive"),
+                       dataset=s.get("dataset"))
+            row["_files"] = [key]
+            row["_own"] = True
+            rows.append(row)
+    return rows
+
+
+def _event_time(event_id):
+    """The aware UTC origin time a Detection event ID (YYYYMMDD_HHMM) spells, or None."""
+    m = re.fullmatch(r"(\d{8})_(\d{4})", str(event_id or ""))
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M").replace(
+            tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _side_for(acquired, event_id):
+    """'pre' / 'post' for an acquisition time against the event's, or ""."""
+    t, ev = _parse_time(acquired), _event_time(event_id)
+    if t is None or ev is None:
+        return ""
+    return "pre" if t < ev else "post"
+
+
+# 26AUG10213657-M2AS_R1C1-200014600605_01_P001.TIF: one tile of a Maxar order
+# delivery. Its catalog ID is in the strip's .IMD beside it (the tile part dropped).
+_MAXAR_TILE_RE = re.compile(
+    r"^(?P<strip>\d{2}[A-Z]{3}\d{8}-[A-Z0-9]+)_R\d+C\d+-(?P<order>\d+_\d{2}_P\d{3})\.TIF$",
+    re.IGNORECASE)
+
+
+def maxar_delivery_scenes(path, event_id=""):
+    """The scene of a GeoTIFF from a Maxar order delivery, read from the .IMD (or
+    .XML) the delivery puts beside it: catalog ID, satellite, acquisition time.
+    [] for any other file, or when that metadata is missing."""
+    name = os.path.basename(str(path or ""))
+    m = _MAXAR_TILE_RE.match(name)
+    if not m:
+        return []
+    stem = os.path.join(os.path.dirname(path), f"{m.group('strip')}-{m.group('order')}")
+    text = ""
+    for ext in (".IMD", ".imd", ".XML", ".xml"):
+        try:
+            with open(stem + ext, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            break
+        except OSError:
+            continue
+
+    def field(imd, xml):
+        hit = re.search(imd + r'\s*=\s*"?([^";\n]+)"?;', text) or re.search(
+            rf"<{xml}>([^<]+)</{xml}>", text)
+        return hit.group(1).strip() if hit else ""
+    cat = field("CatId", "CATID")
+    if not cat:
+        return []
+    when = field("firstLineTime", "FIRSTLINETIME")
+    return [prov.scene(cat, _side_for(when, event_id), when, prov.ARCHIVE_MAXAR,
+                       field("satId", "SATID") or "Maxar")]
+
+
+_PLANET_NAME_RE = re.compile(
+    r"^PlanetScope (?P<side>before|after) (?P<date>\d{4}-\d{2}-\d{2})"
+    r"(?: \((?P<n>\d+) scenes stitched\))?")
+_OPTICAL_NAME_RE = re.compile(r"^(?P<src>S2|Landsat) (?P<side>pre|post) (?P<date>\d{4}-\d{2}-\d{2})")
+_SAR_NAME_RE = re.compile(
+    r"^(?P<tag>S1|NISAR) .*?(?:\d+xpre|(?P<pre>\d{4}-\d{2}-\d{2}))→(?P<post>\d{4}-\d{2}-\d{2})")
+# a signed Sentinel-2 COG: .../S2B_MSIL2A_20260801T212519_N0512_R043_T06VWP_20260801T232136.SAFE/...
+_S2_SAFE_RE = re.compile(r"/(S2[A-D]_MSIL2A_\d{8}T\d{6})_N\d{4}_(R\d{3}_T\w{5}_\d{8}T\d{6})\.SAFE/")
+
+
+def layer_name_scenes(name, source="", planet_search=None, optical_search=None):
+    """What a layer that records nothing says by its name (or stream URL) alone --
+    a layer added before the tabs recorded their scenes (2026-12-01):
+
+      * a Planet tile preview "PlanetScope before 2026-06-04 [(2 scenes stitched)]"
+        -> the Planet search's scenes of that side and day;
+      * a Sentinel-2 / Landsat preview "S2 pre 2026-08-01" -> the one scene of that
+        side, day and source in the search, else just its date; a streamed COG
+        names its scene in the URL;
+      * a SAR change layer "S1 change log-ratio 2026-08-18→2026-08-30 (…)" (a
+        layover-faded copy in the temp dir) -> its two dates.
+
+    A scene the searches no longer list comes back with id "" and its date, which
+    is all the name holds. [] for any other name."""
+    name, source = str(name or ""), str(source or "")
+    m = _S2_SAFE_RE.search(source)
+    if m:
+        sid = f"{m.group(1)}_{m.group(2)}"
+        side = prov.side_in(optical_search, sid)
+        c = prov.candidate(optical_search, sid)
+        return [prov.scene(sid, side, c.get("date") or "", search=_tab_search(
+            optical_search, cloud=True) if c else "")]
+    m = _PLANET_NAME_RE.match(name)
+    if m:
+        side = "pre" if m.group("side") == "before" else "post"
+        day = m.group("date")
+        line = _tab_search(planet_search, cloud=True) if planet_search else ""
+        hits = [c for c in (planet_search or {}).get(side) or []
+                if isinstance(c, dict)
+                and str(c.get("date") or prov.planet_time(c.get("id")))[:10] == day]
+        # the preview showed exactly this many of that day's scenes; when the search
+        # lists another number, which ones is a guess, so only the date is kept
+        if hits and len(hits) == int(m.group("n") or 1):
+            return [prov.scene(c.get("id"), side, c.get("date") or "", search=line,
+                               source="PlanetScope") for c in hits]
+        return [prov.scene("", side, day, prov.ARCHIVE_PLANET, "PSScene")]
+    m = _OPTICAL_NAME_RE.match(name)
+    if m:
+        side, day = m.group("side"), m.group("date")
+        src = "Sentinel-2" if m.group("src") == "S2" else "Landsat"
+        hits = [c for c in (optical_search or {}).get(side) or []
+                if isinstance(c, dict) and str(c.get("date") or "")[:10] == day
+                and (c.get("source") or src) == src]
+        if len(hits) == 1:
+            return [prov.from_candidate(hits[0], side, _tab_search(optical_search, cloud=True))]
+        return [prov.scene("", side, day, source=src)]
+    m = _SAR_NAME_RE.match(name)
+    if m:
+        src = "NISAR" if m.group("tag") == "NISAR" else "Sentinel-1"
+        return [prov.scene("", side, m.group(side), source=src)
+                for side in ("pre", "post") if m.group(side)]
+    return []
+
+
+def _file_rows(path, event_id):
+    """Rows for one GeoTIFF that nothing else placed: the record it carries, else
+    a Maxar delivery's .IMD, else -- a Run's or a Planet render's, made before the
+    records -- its side and date(s) from the name. The last is all that is left
+    when a re-run under the same event ID overwrote the <event>_metadata.json that
+    held its scene IDs (Illiamna, 2026-08-09 after: lost by 2026-12-01)."""
+    scenes = prov.file_scenes(path) or maxar_delivery_scenes(path, event_id)
+    if scenes:
+        return _record_rows({path: scenes}, event_id)
+    name, folder = os.path.basename(path), os.path.basename(os.path.dirname(path))
+    dated = []                          # (side, date)
+    if folder == "qgis_packages":
+        m = _RUN_FILE_RE.search(name)
+        if m:
+            dated = [(m.group("side"), d) for d in (m.group("d1"), m.group("d2")) if d]
+        else:
+            m = _RUN_CHANGE_RE.search(name)
+            if m:
+                dated = [("pre", d) for d in (m.group("p1"), m.group("p2")) if d]
+                dated.append(("post", m.group("q")))
+        sec, archive, dataset = "sentinel2", ARCHIVE_MPC, "sentinel-2-l2a"
+    elif folder == "planet":
+        m = _PLANET_RE.match(name)
+        tags = [(m.group("side"), m.group("tag"))] if m else []
+        m = _PLANET_DB_RE.match(name)
+        if m:
+            tags = [("pre", m.group("pre")), ("post", m.group("post"))]
+        for side, t in tags:
+            d = re.match(r"(\d{4})(\d{2})(\d{2})_", str(t or ""))
+            if d:
+                dated.append((side, f"{d.group(1)}-{d.group(2)}-{d.group(3)}"))
+        sec, archive, dataset = "planetscope", ARCHIVE_PLANET, "PSScene"
+    rows = []
+    for side, day in dated:
+        row = _row(sec, NA, event_id=event_id, side=_side(side), acquired_utc=day,
+                   scene_id=NA, archive=archive, dataset=dataset)
+        row["_files"] = [path]
+        row["_own"] = True
+        rows.append(row)
+    return rows
+
+
+def _own_files(results_dir):
+    """Every GeoTIFF the tabs saved in the project's own folder."""
+    if not results_dir:
+        return []
+    out = []
+    for sub in ("qgis_packages", "planet", os.path.join("sar", "amplitude"),
+                os.path.join("sar", "change")):
+        out += sorted(glob.glob(os.path.join(results_dir, sub, "*.tif")))
+    return out
+
+
 # ---------------------------------------------------------------- together
 
-def collect(results_dir, event_id="", viewer=None, maxar=(), layers=None, extents=None):
+def collect(results_dir, event_id="", viewer=None, maxar=(), layers=None, extents=None,
+            records=None):
     """{section key: [rows]} in SECTIONS order; tables with no rows are left out.
 
     Each row is COLUMNS plus "_search", the line saying how its source was
@@ -660,9 +892,16 @@ def collect(results_dir, event_id="", viewer=None, maxar=(), layers=None, extent
     extents: {path: (minx, miny, maxx, maxy) in lon/lat} of the shared SAR
     files; one whose search was another event's takes the id of the one frame
     there covering all of it.
+    records: {file path, or a key for a layer with no file: [scene, ...]} -- what
+    each layer and file RECORDS it shows (provenance.py). Read first; everything
+    else is the fallback for what was made before the tabs recorded it.
+    results_dir "" (an unsaved project): no folder is the project's own, so only
+    the named files count -- the shared folder an unsaved project writes to
+    holds every event's.
     Rows sort before -> after, then by acquisition time."""
     named = [p for label in ("Before", "After") for p in (viewer or {}).get(label) or [] if p]
     named += [p for p in layers or () if p]
+    named += [p for p in records or () if p and os.path.isabs(p)]
     used = {_norm(p) for p in named}
     extra = {"qgis_packages": [], "planet": [], "sar": []}   # folders those files are in
     for p in named:
@@ -674,7 +913,8 @@ def collect(results_dir, event_id="", viewer=None, maxar=(), layers=None, extent
             extra["sar"].append(os.path.dirname(d))
     if not (results_dir and os.path.isdir(results_dir)):
         results_dir = ""
-    rows = []
+    rows = _record_rows(records, event_id or "")     # what the layers say, first
+
     def sar(results_dir, event_id, more):
         return _sar_rows(results_dir, event_id, more, extents)
 
@@ -688,21 +928,43 @@ def collect(results_dir, event_id="", viewer=None, maxar=(), layers=None, extent
         rows += _maxar_rows(results_dir, event_id or "", maxar)
     except Exception:
         pass
+    # another event's file in the shared folder counts only when a layer reads it
+    rows = [r for r in rows if r.get("_own", True)
+            or any(_norm(f) in used for f in r.get("_files") or [])]
+    # What no reader placed: a GeoTIFF in the project's folder, or one a layer
+    # reads, that carries its own record -- or, made before records, says what it
+    # can by its name (a Run whose metadata.json a re-run overwrote, a Maxar
+    # delivery's .IMD).
+    placed = {_norm(f) for r in rows for f in r.get("_files") or []}
+    for p in _own_files(results_dir) + [p for p in named if p.lower().endswith(".tif")]:
+        if _norm(p) in placed:
+            continue
+        placed.add(_norm(p))
+        try:
+            rows += _file_rows(p, event_id or "")
+        except Exception:               # an unreadable file never costs the rest
+            continue
     out = {key: [] for key, _t in SECTIONS}
-    seen = set()
+    seen = {}
     for r in rows:
         sec = r.pop("_section")
-        files = r.pop("_files", None)
+        r.pop("_files", None)
+        r.pop("_own", None)
         r.pop("_in_figure", None)       # every streamed strip is in the project
-        if not r.pop("_own", True) and not any(_norm(f) in used for f in files or []):
-            continue                    # another event's file in the shared folder
         key = (sec, r["side"], r["scene_id"]) if r["scene_id"] != NA else None
         if key is not None:
-            if key in seen:             # one scene in two runs' composites
+            first = seen.get(key)
+            if first is not None:       # one scene in two runs' composites, or a
+                # record and a file read of it: keep one row, with the best of each
+                if first.get("_search") in (None, NA) and r.get("_search") not in (None, NA):
+                    first["_search"] = r["_search"]
+                if len(first["acquired_utc"]) < len(r["acquired_utc"]) or first["acquired_utc"] == NA:
+                    if r["acquired_utc"] != NA:
+                        first["acquired_utc"] = r["acquired_utc"]
                 continue
-            seen.add(key)
+            seen[key] = r
         out[sec].append(r)
-    for sec in ("sar_sentinel1", "sar_nisar"):
+    for sec in out:
         # Several change maps name one scene, and its amplitude may be there too:
         # an undated-id row says no more than the date, so one per side and day,
         # and none where a row with the scene's id has that day.
@@ -744,7 +1006,10 @@ def search_lines(sections):
     one per source searched, for imagery_details.txt."""
     out = []
     for key, title in SECTIONS:
-        for line in dict.fromkeys(r.get("_search") or NA for r in sections.get(key, [])):
+        lines = list(dict.fromkeys(r.get("_search") or NA for r in sections.get(key, [])))
+        if len(lines) > 1:              # a row whose search is unknown adds nothing
+            lines = [x for x in lines if x != NA]
+        for line in lines:
             note = "; scene_id in the CSV is the Maxar catalog ID" if key == "maxar" else ""
             out.append(f"{title}: {line}{note}")
     return out

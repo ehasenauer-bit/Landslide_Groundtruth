@@ -92,6 +92,7 @@ from . import sar_pairing
 from . import layover_dim
 from . import nisar_read
 from . import layer_group as lg
+from . import provenance
 from .flow_layout import FlowRow
 from .step_box import step_box, tinted
 from .table_fit import bound_height, fit_rows
@@ -2207,6 +2208,25 @@ class SarTab(QWidget):
         hint = " — check the key" if status in (401, 403) else ""
         self._amp_failed(label, f"HTTP {status}{hint}")
 
+    def _scene_of(self, c, side=""):
+        """What a layer made from this radar scene shows (provenance.py): its side
+        of the event from this tab's search, else from its date."""
+        from . import scene_manifest as sm
+        search = self._search_result or {}
+        side = side or provenance.side_in(search, (c or {}).get("id"))
+        if not side:
+            t = sm._parse_time((c or {}).get("date"))
+            ev = sm._parse_time(self.dt_edit.dateTime().toString("yyyy-MM-ddTHH:mm:ss"))
+            if t is not None and ev is not None:
+                side = "pre" if t < ev else "post"
+        return provenance.from_candidate(
+            c, side, sm._tab_search(search, cloud=False) if search else "")
+
+    def _roles_scenes(self, roles):
+        """Every scene a change map was computed from: 'post', and each 'pre<i>'."""
+        return [self._scene_of(c, "post" if role == "post" else "pre")
+                for role, c in (roles or {}).items() if isinstance(c, dict)]
+
     def _amp_file_ready(self, path, label, cand):
         """Load one amplitude GeoTIFF — a Planetary Computer render or a NISAR
         read, same from here on: optional median, optional layover fade, layer
@@ -2217,9 +2237,15 @@ class SarTab(QWidget):
                 self._apply_median(path, k)
             # optionally dim the layover-facing slopes (rewrites path as RGBA)
             self._apply_layover_amplitude(path, cand)
+            # which scene this is, in the saved file and on its layer (provenance.py),
+            # after the rewrites above so they cannot drop it
+            rec = [self._scene_of(cand)]
+            if self._preview_mode == "run":
+                provenance.stamp(path, rec)
             lyr = QgsRasterLayer(path, label)
             if not lyr.isValid():
                 return False
+            provenance.set_layer(lyr, rec)
             lg.add_to_group(lyr, self._amp_group)
             self._preview_added.append(lyr)
             if self._preview_mode != "run":
@@ -2930,6 +2956,10 @@ class SarTab(QWidget):
                 # tempfile does not survive the session — so the ANALYSIS product
                 # is written unconditionally, under the layer's own name.
                 data_path = self._cd_export_float(label, out, gt, proj, meta)
+                # every scene it was computed from, in the file and on the layer
+                # (provenance.py): an Nxpre stack's name does not date its pre scenes
+                rec = self._roles_scenes(roles)
+                provenance.stamp(data_path, rec)
                 try:
                     fd, opath = tempfile.mkstemp(suffix=".tif",
                                                  prefix="landslide_change_")
@@ -2954,6 +2984,7 @@ class SarTab(QWidget):
                 if not lyr.isValid():
                     self._warn(f"{label}: result raster failed to load.")
                     continue
+                provenance.set_layer(lyr, rec)       # opath may be the faded temp copy
                 if not faded:                        # RGBA (faded) is self-styled
                     self._style_cd_layer(lyr, mkey)
                 if cd_group is None:
@@ -2992,7 +3023,9 @@ class SarTab(QWidget):
                     # two runs that differ only in noise reduction overwrite each
                     # other — the same trap the tag was introduced to close
                     eff_res=meta.get("eff_res"), speckle=speckle,
-                    radionorm=radionorm, min_area=min_area))
+                    radionorm=radionorm, min_area=min_area,
+                    # its scenes, for what a merge or fill of it records
+                    scenes=self._roles_scenes(roles)))
                 self._cd_results = self._cd_results[-12:]
                 self.cd_merge_btn.setEnabled(True)
             self._append_log(
@@ -3524,12 +3557,18 @@ class SarTab(QWidget):
         except Exception as e:                   # noqa: BLE001
             self._warn(f"Could not write filled {label_name}: {e}")
             return group, False
+        # made from every pass that went in: all of their scenes (provenance.py)
+        rec = provenance.merged(*(r.get("scenes") for r in results))
+        for p in (fpath, spath):
+            provenance.stamp(p, rec)
         flyr = QgsRasterLayer(fpath, label)
         slyr = QgsRasterLayer(
             spath, f"{tg} FILLED source {pdir} from {odir} {pre_d}→{post_d}")
         if not flyr.isValid() or not slyr.isValid():
             self._warn(f"Filled {label_name}: raster failed to load.")
             return group, False
+        for lyr in (flyr, slyr):
+            provenance.set_layer(lyr, rec)
         self._style_cd_layer(flyr, mkey)
         self._style_fill_source(slyr, pdir, odir)
         if group is None:
@@ -3744,6 +3783,10 @@ class SarTab(QWidget):
             except Exception as e:               # noqa: BLE001
                 self._warn(f"Could not write merged {NAME.get(mkey, mkey)}: {e}")
                 continue
+            # made from every pass that went in: all of their scenes (provenance.py)
+            rec = provenance.merged(*(r.get("scenes") for r in results))
+            for p in (mpath, cpath, dpath):
+                provenance.stamp(p, rec)
             mlyr = QgsRasterLayer(mpath, label)
             clyr = QgsRasterLayer(
                 cpath, f"{tg} MERGED confidence {dirs} {pre_d}→{post_d}")
@@ -3751,6 +3794,8 @@ class SarTab(QWidget):
             if not mlyr.isValid() or not clyr.isValid() or not dlyr.isValid():
                 self._warn(f"Merged {NAME.get(mkey, mkey)}: raster failed to load.")
                 continue
+            for lyr in (mlyr, clyr, dlyr):
+                provenance.set_layer(lyr, rec)
             self._style_cd_layer(mlyr, mkey)
             self._style_cd_layer(dlyr, mkey)     # same ramp: only the holes differ
             self._style_cd_confidence(clyr)

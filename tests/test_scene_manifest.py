@@ -230,8 +230,13 @@ with tempfile.TemporaryDirectory() as proj:
           "S2A_NEVER_DOWNLOADED" not in ids(every, "sentinel2"))
     check("a re-toned Planet render is the same scene, not a second row",
           ids(every, "planetscope").count("20981225_211844_55_2534") == 1)
-    check("a hashed Planet render render.json no longer knows keeps its tag",
-          "20990110_3scenes_deadbeef" in ids(every, "planetscope"))
+    # a hash is not a scene ID an archive knows (it used to be listed as one): the
+    # row keeps what the name does say, the side and the day
+    lost = [r for r in every.get("planetscope", []) if r["acquired_utc"] == "2099-01-10"]
+    check(f"a hashed Planet render render.json no longer knows: its side and day, no ID "
+          f"({lost})",
+          "20990110_3scenes_deadbeef" not in ids(every, "planetscope")
+          and len(lost) == 1 and lost[0]["scene_id"] == M.NA and lost[0]["side"] == "after")
     check("tables come in SECTIONS order, empty ones left out",
           list(every) == [k for k, _t in M.SECTIONS if k in every]
           and "maxar" not in M.collect(proj, ev))

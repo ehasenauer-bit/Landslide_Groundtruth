@@ -1899,6 +1899,9 @@ class Viewer3DTab(QWidget):
         if not lyr.isValid():
             self._log(f"flip cache: cached layer invalid for {src.name()}.")
             return None
+        # the copy shows the same scenes as the layer it was warped from
+        from . import provenance
+        provenance.set_layer(lyr, provenance.of_layer(src))
         QgsProject.instance().addMapLayer(lyr, False)   # keep the legend tidy
         self._log(f"flip cache: ready — {lyr.name()}")
         return lyr
@@ -2412,11 +2415,12 @@ class Viewer3DTab(QWidget):
             sar = [p for p in used
                    if os.path.basename(os.path.dirname(p)) in ("amplitude", "change")
                    and os.path.basename(os.path.dirname(os.path.dirname(p))) == "sar"]
-            sections = sm.collect(self.dock.results_dir(), event_id,
+            sections = sm.collect(self._own_results_dir(), event_id,
                                   viewer={"Before": paths(before), "After": paths(after)},
                                   maxar=self._maxar_streams(before, after),
                                   layers=used,
-                                  extents={p: self._raster_lonlat_box(p) for p in sar})
+                                  extents={p: self._raster_lonlat_box(p) for p in sar},
+                                  records=self._layer_records())
             cfg = sm.payload(sections, self._csv_event_id(event_id))
         except Exception as e:
             import traceback
@@ -2435,6 +2439,59 @@ class Viewer3DTab(QWidget):
             self._csv_note = (greyed + "no layer in this project is a downloaded scene, "
                               "and the project folder holds none.")
         return cfg
+
+    def _own_results_dir(self):
+        """The project's own results folder -- "" for a project never saved. That
+        one writes into the shared results folder, which holds every event's
+        files: read as the project's own, its CSV listed 196 scenes of every event
+        (audit, 2026-12-01). Unsaved, only the files its layers read count."""
+        if not QgsProject.instance().fileName():
+            return ""
+        return self.dock.results_dir() or ""
+
+    def _layer_records(self):
+        """{file path, or 'layer:<id>' for a layer with no file: [scene, ...]} --
+        what each imagery layer in the project shows, for the metadata CSV.
+
+        A layer's own record first (the landslide/scenes property the tabs set as
+        they add imagery, since 2026-12-01), else the one in the GeoTIFF it reads.
+        A layer from before then names its scenes only by its name: a Planet tile
+        preview "PlanetScope before 2026-06-04" (a stream, no file) is matched to
+        the Planet search's scenes of that day -- the whole figure of the
+        2026-06-15 project, whose CSV was empty."""
+        from . import provenance
+        from . import scene_manifest as sm
+        own = self._own_results_dir()
+        searches = {}
+
+        def search(kind):
+            """The project's saved Planet / Sentinel-2 search, else the tab's last."""
+            if kind not in searches:
+                rel = ("planet", "search.json") if kind == "planet" else ("search.json",)
+                doc = sm._load_json(os.path.join(own, *rel)) if own else None
+                if not doc:
+                    tab = getattr(self.dock, "planet_tab", None) if kind == "planet" \
+                        else self.dock
+                    doc = getattr(tab, "_search_result", None)
+                searches[kind] = doc if isinstance(doc, dict) else {}
+            return searches[kind]
+        out = {}
+        for lyr in QgsProject.instance().mapLayers().values():
+            if not isinstance(lyr, QgsRasterLayer):
+                continue
+            try:
+                name, src = lyr.name(), lyr.source() or ""
+                lid = lyr.id()
+            except RuntimeError:
+                continue
+            scenes = provenance.of_layer(lyr) or sm.layer_name_scenes(
+                name, src, planet_search=search("planet"), optical_search=search("optical"))
+            if not scenes:
+                continue
+            key = provenance.layer_source_file(lyr) or f"layer:{lid}"
+            out.setdefault(key, [])
+            out[key] += scenes
+        return out
 
     def _used_files(self, before, after, where=None):
         """Every file the project uses beyond the figure, for the metadata CSV:
@@ -2458,7 +2515,7 @@ class Viewer3DTab(QWidget):
         if where is None:
             return files
         day = self._event_day()
-        own = self.dock.results_dir()
+        own = self._own_results_dir()
         own = os.path.normcase(os.path.abspath(os.path.join(own, "sar"))) if own else ""
         shared = set()
         for lyr in list(before) + list(after):

@@ -57,6 +57,7 @@ from .table_fit import bound_height, fit_rows
 from . import coord_paste
 from . import layer_group as lg
 from . import planet_keystore
+from . import provenance
 
 # Planet's Data API tile service (undocumented, but stable — it's what Planet
 # Explorer's "Add preview to map" relies on). POST scene ids to get a tile hash,
@@ -1744,7 +1745,7 @@ class PlanetTab(QWidget):
             self._append_log(f"    tile request failed for {name} (HTTP {status})"
                              f"{f': {detail}' if detail else ''}{hint}")
         else:
-            self._add_tile_layer(name, tile_hash)
+            self._add_tile_layer(name, tile_hash, ids)
             self._grow_preview_extent(bounds)
         self._tile_pending -= 1
         if self._tile_pending <= 0:
@@ -1962,6 +1963,10 @@ class PlanetTab(QWidget):
         # every earlier render stays loaded. The only layer this replaces is one reading
         # the very file being loaded again (see _drop_layers_reading).
         loaded = 0
+        # which scenes each rendered GeoTIFF shows, in the file and on its layer
+        # (provenance.py): a multi-scene render is named by a hash render.json alone
+        # resolves, and the next render overwrites render.json
+        recs = {s: self._scene_records(scenes.get(s) or [], s) for s in ("pre", "post")}
         for side in ("pre", "post"):
             path = result.get(side)
             if not path or not os.path.exists(path):
@@ -1969,7 +1974,9 @@ class PlanetTab(QWidget):
             label = labels.get(side) \
                 or f"PlanetScope {'before' if side == 'pre' else 'after'}"
             label += f" · SR detail ({tone_word})"
+            provenance.stamp(path, recs[side])
             lyr = QgsRasterLayer(path, label)
+            provenance.set_layer(lyr, recs[side])
             if lyr.isValid():
                 self._drop_layers_reading(path)
                 lg.add_to_group(lyr, group)
@@ -1987,7 +1994,9 @@ class PlanetTab(QWidget):
         if dpath and os.path.exists(dpath) and self.dbright_check.isChecked():
             dpair = lg.date_pair(dates.get("pre"), dates.get("post"))
             dlabel = "PlanetScope dBrightness" + (f" {dpair}" if dpair else "")
+            provenance.stamp(dpath, recs["pre"] + recs["post"])
             dlyr = QgsRasterLayer(dpath, dlabel)
+            provenance.set_layer(dlyr, recs["pre"] + recs["post"])
             if dlyr.isValid():
                 self.dock._style_dbright(dlyr)
                 self._drop_layers_reading(dpath)
@@ -2435,7 +2444,21 @@ class PlanetTab(QWidget):
         self.task.taskTerminated.connect(self._on_detail_done)
         QgsApplication.taskManager().addTask(self.task)
 
-    def _add_tile_layer(self, name, tile_hash):
+    def _scene_records(self, ids, side=""):
+        """What a layer made from these PlanetScope scenes shows (provenance.py):
+        each scene's side and time from this tab's search, else from its ID."""
+        from . import scene_manifest as sm
+        search = self._search_result or {}
+        line = sm._tab_search(search, cloud=True) if search else ""
+        out = []
+        for sid in ids or ():
+            c = provenance.candidate(search, sid)
+            out.append(provenance.scene(sid, side or provenance.side_in(search, sid),
+                                        c.get("date") or "", search=line if c else "",
+                                        source="PlanetScope"))
+        return out
+
+    def _add_tile_layer(self, name, tile_hash, ids=()):
         # Build the XYZ datasource URI exactly like Planet's own qgis-planet-plugin
         # (planet_api/p_client.tile_service_url + pe_utils.tile_service_data_src_uri):
         # a RAW, unencoded tile URL placed last, with {z}/{x}/{y} kept as literal
@@ -2460,6 +2483,11 @@ class PlanetTab(QWidget):
         if not lyr.isValid():
             self._append_log(f"    could not build the tile layer for {name}")
             return
+        # A tile stream leaves no file, and its url names only a tile hash: the
+        # layer is the one place to say which scenes it shows. Without it the
+        # metadata CSV of a figure made from previews was empty (2026-06-15).
+        side = "pre" if " before " in f" {name} " else "post" if " after " in f" {name} " else ""
+        provenance.set_layer(lyr, self._scene_records(ids, side))
         self._clip_preview(lyr)
         lg.add_to_group(lyr, self._preview_group)
         self._preview_layers.append(lyr)
