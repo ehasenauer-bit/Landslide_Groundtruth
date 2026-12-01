@@ -453,8 +453,77 @@ check("rows and readouts cleared, so no export mixes two events",
       vol._rows == [] and vol._current is None
       and vol.vol_scar_out.text() == "press Measure")
 
+print("\n=== an outline whose file was moved or renamed says so ===")
+# Hubbard, 2026-12-01: both source outlines renamed in gpkg_files/ outside QGIS;
+# the readout said "has no polygon yet" and the saved project pointed at nothing.
+import shutil, tempfile
+from qgis.core import QgsCoordinateTransformContext, QgsVectorFileWriter
+tmp = tempfile.mkdtemp()
+
+
+def gpkg_layer(name, stem, wkt):
+    mem = QgsVectorLayer("Polygon?crs=EPSG:3338", stem, "memory")
+    f = QgsFeature(); f.setGeometry(QgsGeometry.fromWkt(wkt))
+    mem.dataProvider().addFeatures([f])
+    path = os.path.join(tmp, stem + ".gpkg")
+    opts = QgsVectorFileWriter.SaveVectorOptions()
+    opts.driverName, opts.layerName = "GPKG", stem
+    QgsVectorFileWriter.writeAsVectorFormatV3(mem, path, QgsCoordinateTransformContext(), opts)
+    lyr = QgsVectorLayer(f"{path}|layername={stem}", name, "ogr")
+    project.addMapLayer(lyr)
+    return lyr, path
+
+
+g_total, _p = gpkg_layer("Total Area", "total_area", "POLYGON((0 1000000, 1000 1000000, "
+                         "1000 1001000, 0 1001000, 0 1000000))")             # 1 km²
+g_best, _p = gpkg_layer("Source Area (best)", "source_area_best", "POLYGON((300 1000750, "
+                        "700 1000750, 700 1001000, 300 1001000, 300 1000750))")  # 0.1 km²
+g_low, low_path = gpkg_layer("slide 1 Source Area (low)", "slide_1_source_area_low",
+                             "POLYGON((400 1000800, 600 1000800, 600 1001000, "
+                             "400 1001000, 400 1000800))")                     # 0.04 km²
+vol._low_combo.setCurrentIndex(vol._low_combo.findData(g_low.id()))
+vol._update_role_label()
+check(f"all three files there: no warning ({vol.role_lbl.text()!r})",
+      "not found" not in vol.role_lbl.text() and "src low 0.04 km²" in vol.role_lbl.text())
+renamed = os.path.join(tmp, "20990101_0000_source_area_low.gpkg")
+os.rename(low_path, renamed)                       # what Finder does: the main file only
+vol._update_role_label()
+check(f"renamed in this session: the readout names the layer and its file "
+      f"({vol.role_lbl.text()[-150:]!r})",
+      "⚠" in vol.role_lbl.text() and "“slide 1 Source Area (low)” "
+      "(slide_1_source_area_low.gpkg): its file not found" in vol.role_lbl.text()
+      and "Change Data Source" in vol.role_lbl.text())
+vol.name_edit.setText("Renamed slide")
+vol._measure()
+check(f"and Measure warns under the volumes ({vol.vol_warn_lbl.text()[:70]!r}…)",
+      vol.vol_warn_lbl.isVisibleTo(vol)
+      and "slide_1_source_area_low.gpkg): its file not found" in vol.vol_warn_lbl.text())
+qgz = os.path.join(tmp, "renamed.qgz")
+os.rename(renamed, low_path)
+project.write(qgz)
+os.rename(low_path, renamed)
+project.read(qgz)                                  # reopened: the layer comes back broken
+low_back = (project.mapLayersByName("slide 1 Source Area (low)") or [None])[0]
+vol._refresh_layers()
+vol._update_role_label()
+check("reopened: the broken layer is still offered for its role",
+      low_back is not None and not low_back.isValid() and vol._role_layer("low") is low_back)
+check(f"… and the readout says its file is missing, not that it has no polygon "
+      f"({vol.role_lbl.text()[:90]!r}…)",
+      "src low: “slide 1 Source Area (low)” — its file is missing" in vol.role_lbl.text()
+      and "has no polygon yet" not in vol.role_lbl.text())
+os.rename(renamed, low_path)
+project.clear()
+shutil.rmtree(tmp, ignore_errors=True)
+
 project.clear()
 dock.teardown()
 print(f"\n{OK} passed, {FAIL} failed")
 print("ALL PASS" if not FAIL else "FAILURES")
+# Shut down in QGIS's own order (see test_outline_saved.py): once this file has
+# had GeoPackage layers, QGIS 4 segfaults at interpreter exit (exit 139, after
+# every check passed) unless the dock goes before the providers.
+del dock, vol
+import gc; gc.collect()
+app.exitQgis()
 sys.exit(1 if FAIL else 0)

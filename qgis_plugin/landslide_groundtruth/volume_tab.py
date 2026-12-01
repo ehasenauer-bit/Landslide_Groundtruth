@@ -808,15 +808,19 @@ class VolumeTab(QWidget):
         fit a missing outline will leave out."""
         if not hasattr(self, "role_lbl"):
             return
-        parts, areas = [], {}
+        parts, areas, gone = [], {}, []
         for role, label in (("total", "TOTAL"), ("low", "src low"),
                             ("best", "src best"), ("high", "src high")):
             layer = self._role_layer(role)
             if layer is None:
                 continue
+            missing = self._missing_file(layer)
+            if missing:
+                gone.append(f"“{layer.name()}” ({os.path.basename(missing)})")
             measured = self._layer_areas(layer)
             if not measured:
-                parts.append(f"{label}: “{layer.name()}” has no polygon yet")
+                parts.append(f"{label}: “{layer.name()}” "
+                             + ("— its file is missing" if missing else "has no polygon yet"))
                 continue
             areas[role] = measured[0][0]
             extra = f" (largest of {len(measured)})" if len(measured) > 1 else ""
@@ -828,6 +832,10 @@ class VolumeTab(QWidget):
             self.role_lbl.setStyleSheet("QLabel { color: palette(mid); }")
             return
         text = "  ·  ".join(parts)
+        if gone:
+            self.role_lbl.setText(f"{text}\n⚠ {self._missing_note(gone)}")
+            self.role_lbl.setStyleSheet(status_css("error"))
+            return
         problem = self._role_order_problem(areas)
         if problem:
             self.role_lbl.setText(f"{text}\n⚠ {problem}")
@@ -843,6 +851,35 @@ class VolumeTab(QWidget):
         self.role_lbl.setText(f"{text}\n{note}" if note else text)
         self.role_lbl.setStyleSheet(status_css("warn") if note
                                     else "QLabel { color: palette(mid); }")
+
+    @staticmethod
+    def _missing_file(layer):
+        """The file an outline layer reads, when it is no longer there; "" when
+        it is, and for a layer with no file (memory, a database, a web service).
+
+        A file moved or renamed outside QGIS leaves the layer pointing at the old
+        name. It then reads as empty, and the readout used to say "has no polygon
+        yet" (Hubbard, 2026-12-01: both source outlines renamed in gpkg_files/).
+        Anything drawn into it then has no file to be saved to, and the project
+        reopens with the layer broken."""
+        try:
+            if layer.providerType() != "ogr":
+                return ""
+            path = (layer.source() or "").split("|")[0]
+        except RuntimeError:                 # the layer was deleted under us
+            return ""
+        if not path or not os.path.isabs(path):
+            return ""
+        return "" if os.path.exists(path) else path
+
+    @staticmethod
+    def _missing_note(gone):
+        """What to do about outline layers whose files are gone: gone is
+        ['“layer” (file name)', …]."""
+        its = "its file" if len(gone) == 1 else "their files"
+        return (f"{', '.join(gone)}: {its} not found — moved or renamed outside "
+                "QGIS? Right-click the layer → Change Data Source… and pick the "
+                "file again, before drawing into it.")
 
     def _role_order_problem(self, areas):
         """Plain-language description of an inconsistent assignment, or None.
@@ -1387,9 +1424,11 @@ class VolumeTab(QWidget):
             return None, None, None
         area, feature, measured = self._layer_total(layer)
         if area is None:
+            missing = self._missing_file(layer)
             self._append_log(
-                f"{label}: “{layer.name()}” has no measurable polygon — it is "
-                "empty, or its CRS could not be resolved (see above).")
+                f"{label}: “{layer.name()}” has no measurable polygon — "
+                + (f"its file is missing ({missing})." if missing else
+                   "it is empty, or its CRS could not be resolved (see above)."))
             return None, None, layer
         if len(measured) > 1:
             others = ", ".join(_fmt(a) + " m²" for a, _f in measured[1:])
@@ -1416,6 +1455,7 @@ class VolumeTab(QWidget):
                 "This project has no polygon layer yet — press New beside Total "
                 "area to make one and start drawing.")
             return
+        self._update_role_label()          # a file may have gone since it last ran
         a_total, total_feat, total_layer = self._role_area("total", "Total area")
         a_best, best_feat, best_layer = self._role_area("best", "Source best")
         a_low, _lf, low_layer = self._role_area("low", "Source low")
@@ -1436,6 +1476,11 @@ class VolumeTab(QWidget):
             return
 
         warnings = []
+        gone = [f"“{lyr.name()}” ({os.path.basename(self._missing_file(lyr))})"
+                for lyr in (total_layer, best_layer, low_layer, high_layer)
+                if lyr is not None and self._missing_file(lyr)]
+        if gone:
+            warnings.append(self._missing_note(gone))
         scar = self._scar_volume(a_best, a_low, a_high, warnings)
         if total_feat is not None and best_feat is not None:
             note = self._warn_if_total_excludes_source(
