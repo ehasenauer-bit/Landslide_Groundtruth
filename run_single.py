@@ -272,7 +272,8 @@ def _search_one_source(s, lat, lon, radius_km, when: dt.datetime, args):
                                 post_days=args.post_days,
                                 auto_window=args.auto_window, sensor=s,
                                 cloud_weight=args.cloud_weight,
-                                max_cloud_pct=args.max_cloud)
+                                max_cloud_pct=args.max_cloud,
+                                show_cloudy=getattr(args, "show_cloudy", False))
     except Exception as e:
         return None, f"{s}: {type(e).__name__}: {e}"
     note = None
@@ -299,14 +300,18 @@ def _search_candidates(lat, lon, radius_km, when: dt.datetime, args) -> dict:
                "s2": ["s2"], "landsat": ["landsat"], "s1": ["s1"],
                "sar": ["s1", "nisar"], "nisar": ["nisar"],
                "dem": ["dem"]}[args.prefer]
+    skipped = []
     if "s2" in sensors and when < dt.datetime(2016, 1, 1):
         sensors = [s for s in sensors if s != "s2"]
         if "landsat" not in sensors:
             sensors.append("landsat")
+        # said, not silent: a Sentinel-2 search that comes back as Landsat alone
+        # otherwise reads as "no Sentinel-2 here" (2026-11-20 audit)
+        skipped.append("Sentinel-2 not searched: the event is before 2016, so Landsat "
+                       "was searched instead")
     # NISAR only where the window can reach its archive (science from 2025-10-17).
     # The date is the permissive floor only — whether data exists is the granule
     # search's job, see nisar_imagery.applicable — so this drops nothing real.
-    skipped = []
     if "nisar" in sensors:
         import nisar_imagery as ni
         if not ni.applicable(when, args.pre_days, args.post_days):
@@ -314,7 +319,7 @@ def _search_candidates(lat, lon, radius_km, when: dt.datetime, args) -> dict:
             skipped.append(f"NISAR not searched: this window ends before its first "
                            f"science acquisition ({ni.FIRST_SCIENCE:%Y-%m-%d})")
     if not sensors:
-        return dict(pre=[], post=[], notes=skipped, failed=[])
+        return dict(pre=[], post=[], notes=skipped, failed=[], withheld=[])
 
     # The per-source searches are independent network-bound calls, so fan them out
     # across threads: the preview then returns in ~the slowest single source
@@ -330,11 +335,15 @@ def _search_candidates(lat, lon, radius_km, when: dt.datetime, args) -> dict:
     # Sources whose search raised, so a caller can tell "searched, nothing matched" from
     # "never searched" — the tab used to report a failed Planet search as 0 scenes found.
     failed = [note for r, note in results if r is None and note]
+    # Per source and side, what the window held that the list leaves out (Sentinel-2 /
+    # Landsat; see imagery.search_event) — the plugin's message bar sums these.
+    withheld = []
     for r, note in results:
         if r is not None:
             pre += r["pre"]
             post += r["post"]
             notes += r.get("notes", [])   # source-specific hints (e.g. DEM strips)
+            withheld += r.get("withheld", [])
             # OmniCloudMask fell back to the SCL/QA lower bound for this source —
             # surface WHY (bad venv, read error) instead of silently showing the
             # under-counting number.
@@ -344,7 +353,7 @@ def _search_candidates(lat, lon, radius_km, when: dt.datetime, args) -> dict:
             notes.append(note)
     pre.sort(key=lambda c: c.get("gap_days") if c.get("gap_days") is not None else 1e9)
     post.sort(key=lambda c: c.get("gap_days") if c.get("gap_days") is not None else 1e9)
-    return dict(pre=pre, post=post, notes=notes, failed=failed)
+    return dict(pre=pre, post=post, notes=notes, failed=failed, withheld=withheld)
 
 
 def _print_search_table(res: dict):
@@ -410,12 +419,13 @@ def main():
                          "Ignored with --auto-window. (default 0.5)")
     ap.add_argument("--max-cloud", type=float, default=None,
                     help="max cloud cover %% to consider. 100 (or omitted, for "
-                         "--search-only) = NO CAP: every acquisition in the window is listed, "
-                         "clouds and all, so scenes can be judged by eye rather than by "
-                         "metadata. With --search-only on Sentinel-2/Landsat it is the cloud "
-                         "OVER THE AOI (OmniCloudMask, the plugin's Cloud column; the tile's "
-                         "eo:cloud_cover calls snow cloud at low sun), and the search reads "
-                         "further back until each side's list is full. A Run's automatic pick "
+                         "--search-only) = NO CAP: the acquisitions nearest the event are "
+                         "listed, clouds and all, so scenes can be judged by eye rather than "
+                         "by metadata. With --search-only on Sentinel-2/Landsat it is the "
+                         "cloud OVER THE AOI (OmniCloudMask, the plugin's Cloud column; the "
+                         "tile's eo:cloud_cover calls snow cloud at low sun), and the search "
+                         "reads further out until each side's list is full; the notes say "
+                         "what each side left out. A Run's automatic pick "
                          "and PlanetScope still cap the whole-scene number. Either way it only "
                          "picks WHICH scenes are used — a Run composites them as acquired, "
                          "with no per-pixel cloud masking (Sentinel-2/Landsat; see "
@@ -423,6 +433,12 @@ def main():
                          "still caps (PlanetScope 80, Sentinel-2/Landsat 60, either one 20 "
                          "with --auto-window), since it picks scenes for you rather than "
                          "showing them to you.")
+    ap.add_argument("--show-cloudy", action="store_true",
+                    help="--search-only on Sentinel-2/Landsat (the plugin's unticked cloud "
+                         "filter): search as far out as --max-cloud would, but also list the "
+                         "scenes it hides on the dates nearest the event, so the list is "
+                         "everything the filtered search lists plus the cloudier scenes near "
+                         "the event. Ignored without --search-only.")
     ap.add_argument("--coverage", choices=["aoi", "point"], default="point",
                     help="PlanetScope coverage requirement: 'point' = scene footprint must "
                          "contain the exact epicentre (stricter; default, as the plugin "
@@ -733,6 +749,7 @@ def main():
                      pre_days=a.pre_days, post_days=a.post_days,
                      radius_scale=1.0, auto_window=a.auto_window,
                      cloud_weight=a.cloud_weight, max_cloud=a.max_cloud,
+                     show_cloudy=a.show_cloudy,
                      coverage=a.coverage, quality=a.quality, scenes=a.scenes,
                      pre_scene_ids=_id_list(a.pre_scene_ids),
                      post_scene_ids=_id_list(a.post_scene_ids))
@@ -747,12 +764,13 @@ def main():
         except Exception as e:
             traceback.print_exc()
             res = dict(pre=[], post=[], notes=[f"search failed: {e}"],
-                       failed=[f"search failed: {e}"])
+                       failed=[f"search failed: {e}"], withheld=[])
         res.update(event_id=event_id, lat=a.lat, lon=a.lon,
                    datetime_utc=a.when.isoformat(),
                    params=dict(pre_days=a.pre_days, post_days=a.post_days,
                                auto_window=a.auto_window,
                                cloud_weight=a.cloud_weight, max_cloud=a.max_cloud,
+                               show_cloudy=a.show_cloudy,
                                coverage=a.coverage, quality=a.quality,
                                prefer=a.prefer, radius_km=a.radius_km))
         search_path = os.path.join(a.out, "search.json")

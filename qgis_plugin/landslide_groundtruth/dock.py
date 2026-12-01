@@ -250,6 +250,36 @@ def _change_kind(name):
             return key
     return ""
 
+
+def count_dates(rows):
+    """Distinct acquisition dates among candidate rows, per source. A Sentinel-2
+    pass over the search box is 2-3 MGRS tile rows of one date (see
+    imagery._group_passes), so the row count alone overstates the dates."""
+    return len({(c.get("source"), (c.get("date") or "")[:10]) for c in rows})
+
+
+def search_summary(result):
+    """The message-bar line for a finished Sentinel-2 / Landsat search: scenes and
+    dates found per side, then how many scenes the window held that are not listed
+    (search.json 'withheld', summed over sources and sides; the Log carries the
+    per-side lines from imagery._withheld_notes). Those used to reach only the Log,
+    and a side that filled said nothing at all (2026-11-20 audit)."""
+    pre, post = result.get("pre", []), result.get("post", [])
+    msg = (f"Found {len(pre)} pre / {len(post)} post candidate scenes on "
+           f"{count_dates(pre)} / {count_dates(post)} dates (no orders placed).")
+    w = result.get("withheld") or []
+    hidden = sum(r.get("hidden", 0) for r in w)
+    far = sum(r.get("unlisted", 0) for r in w)
+    if hidden or far:
+        caps = {r.get("cap") for r in w if r.get("hidden")}
+        than = f" than {caps.pop():.0f}%" if len(caps) == 1 else ""
+        parts = ([f"{hidden} cloudier{than}"] if hidden else []) + (
+            [f"{far} farther from the event"] if far else [])
+        msg += (" Not listed: " + ", ".join(parts)
+                + " (the Log says which side and why).")
+    return msg
+
+
 class LandslideDock(QgsDockWidget):
     def __init__(self, iface):
         super().__init__("Landslide Ground-Truthing")
@@ -1104,18 +1134,23 @@ class LandslideDock(QgsDockWidget):
         # Cloud filtering is ON by default at 50%, judged on the Cloud column —
         # the cloud over the AOI (imagery.search_event) — not the tile's
         # eo:cloud_cover: at low winter sun that calls clear snow cloud and hid
-        # every November 2026 Iliamna scene (2026-11-16). Untick the box to list
-        # the nearest scenes, clouds and all, and pick purely by thumbnail.
+        # every November 2026 Iliamna scene (2026-11-16). Unticked, the search
+        # also lists the cloudier scenes nearest the event (see _search), so
+        # unticking only ever adds rows.
         self.cloud_filter_check = QCheckBox("Hide scenes cloudier than")
         self.cloud_filter_check.setChecked(True)
         self.cloud_filter_check.setToolTip(
             "On (default): hide scenes whose cloud OVER YOUR AOI — the Cloud "
             "column — exceeds the value on the right. The search then reads "
-            "further back in the window until each side's list is full, so a "
+            "further out in the window until each side has enough dates, so a "
             "cloudy season makes it slower. The whole-scene cloud cover is not "
             "used: at low winter sun it counts clear snow as cloud.\n"
-            "Off: NO cloud filtering — the scenes nearest the event are listed, "
-            "clouds and all, so you can see the clouds and pick by eye.\n"
+            "Off: the same search, plus the cloudier scenes on the dates nearest "
+            "the event, so you can see the clouds and pick by eye. Unticking only "
+            "adds rows: every clear scene the filter finds stays listed.\n"
+            "Each side lists the 12-24 dates nearest the event (more for a longer "
+            "window), every tile of each; the Log says what else the window held "
+            "and why it isn't listed.\n"
             "Either way this only chooses WHICH scenes are listed: a Run downloads "
             "the scenes as acquired, with the cloud left in. No pixels are masked "
             "out for cloud, so you never get holes in the imagery.")
@@ -1166,7 +1201,9 @@ class LandslideDock(QgsDockWidget):
             "nearest the event date first, and show them below with their browse "
             "images. Nothing is downloaded and no order is placed — use it to check "
             "coverage and pick the scenes before a full Run. Scenes over the cloud "
-            "cap are hidden by default; untick the cloud filter to list them too.")
+            "cap are hidden by default; untick the cloud filter to list the cloudier "
+            "ones nearest the event too. The message bar and the Log say what "
+            "each side left out.")
         self.search_btn.clicked.connect(self._search)
         self.map_preview_btn = QPushButton("Preview on map")
         self.map_preview_btn.setToolTip(
@@ -1989,6 +2026,15 @@ class LandslideDock(QgsDockWidget):
             return
         python, script, project, out, args = c
         args = args + ["--search-only"]
+        if not self.cloud_filter_check.isChecked():
+            # Unticked: search as far out as the filter would and list the cloudier
+            # scenes on the nearest dates too, so unticking only ever ADDS rows. It
+            # used to list just the nearest scenes and dropped the clear ones the
+            # filter had found further out (Willow 2026-11-14 at 0.0%, the only clear
+            # post-event view; 2026-11-20 audit). A Run keeps --max-cloud 100.
+            i = args.index("--max-cloud")
+            args[i + 1] = f"{self.cloud_spin.value():.0f}"
+            args.append("--show-cloudy")
         # remember what this search was run under; _run rejects the table once any
         # of these change (so old scenes can't download under a new date/location).
         self._search_sig = self._search_signature()
@@ -2036,15 +2082,33 @@ class LandslideDock(QgsDockWidget):
         has_streamable = bool(self._best_streamable("pre") or self._best_streamable("post"))
         self.map_preview_btn.setEnabled(has_streamable)
         npre, npost = len(result.get("pre", [])), len(result.get("post", []))
+        failed = result.get("failed") or []
+        why = "; ".join(failed)
+        bar = self.iface.messageBar()
+        if failed and not (npre or npost):
+            # The search itself raised (no answer from Planetary Computer, …), so
+            # nothing was searched. "Found 0 scenes" reads as an empty sky and sends
+            # you off loosening filters that were never applied (planet_tab had the
+            # same fix in cd036e5; this tab never read 'failed').
+            self._append_log(f"Search FAILED — no scenes are listed because none "
+                             f"were searched: {why}")
+            bar.pushWarning(
+                "Landslide", f"Search failed, so no scenes are listed ({why}). Your "
+                "filters aren't the cause: press Search again, and if it keeps "
+                "failing check your connection and the Log.")
+            return
+        summary = search_summary(result)
+        if failed:
+            # one source answered, the other didn't (Auto searches both)
+            self._append_log(f"Search FAILED for part of it: {why}")
+            bar.pushWarning("Landslide", f"{summary} Not searched: {why}.")
+        else:
+            bar.pushInfo("Landslide", summary)
         # A quiet fall-back to the SCL/QA lower bound is exactly what looked like
         # "the cloud % is inaccurate", so shout it in the message bar (not just the
-        # log) with the reason and the fix.
+        # log) with the reason and the fix. Pushed last, so it sits on top.
         if ocm_warn:
-            self.iface.messageBar().pushWarning("Landslide — cloud %", ocm_warn)
-        else:
-            self.iface.messageBar().pushInfo(
-                "Landslide", f"Found {npre} pre / {npost} post candidate scenes "
-                             f"(no orders placed).")
+            bar.pushWarning("Landslide — cloud %", ocm_warn)
 
     def _fill_table(self, result):
         pre = result.get("pre", [])
@@ -2517,7 +2581,10 @@ class LandslideDock(QgsDockWidget):
             cands = result.get(side, [])
             if not cands:
                 continue
-            self.gallery_layout.addWidget(QLabel(f"<b>{title}</b> ({len(cands)} scenes)"))
+            nd = count_dates(cands)
+            self.gallery_layout.addWidget(QLabel(
+                f"<b>{title}</b> ({len(cands)} scene{'s' if len(cands) != 1 else ''} "
+                f"on {nd} date{'s' if nd != 1 else ''})"))
             host = QWidget()
             grid = QGridLayout(host)
             grid.setContentsMargins(0, 0, 0, 0)
