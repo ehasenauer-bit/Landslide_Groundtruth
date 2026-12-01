@@ -630,6 +630,27 @@ check("the viewer's CSV payload has the Maxar rows, and its search line",
       and any(l.startswith("Maxar / WorldView: within") for l in csv_cfg["searches"]))
 check(f"the CSV is named for the Detection's event ID ({csv_cfg and csv_cfg['name']})",
       csv_cfg is not None and csv_cfg["name"] == "20260808_1300_remote_sensing.csv")
+check("a CSV with scenes leaves nothing to warn about", v3d._csv_note == "")
+_collect = SM.collect
+try:
+    # Valdez, 2026-12-01: the listing failed and only the log said so
+    def _boom(*a, **k):
+        raise TypeError("collect() got an unexpected keyword argument 'extents'")
+    SM.collect = _boom
+    failed = v3d._scene_csv([b2], [a2])
+    note = v3d._csv_note
+    check(f"a failed listing exports no scene list, and says why ({note})",
+          failed is None and "greyed out" in note and "unexpected keyword argument" in note)
+    check("… with the traceback in the log",
+          "Traceback" in v3d.log.toPlainText().rsplit("Metadata CSV skipped", 1)[-1])
+    SM.collect = lambda *a, **k: {}
+    empty = v3d._scene_csv([b2], [a2])
+    check(f"a project with no downloaded scene says so too ({v3d._csv_note})",
+          empty is not None and empty["n"] == 0 and "no layer in this project" in v3d._csv_note)
+finally:
+    SM.collect = _collect
+v3d._scene_csv([b2], [a2])
+check("… and the next good listing clears it", v3d._csv_note == "")
 
 print("\n=== table and footprints select each other ===")
 tab._table.selectRow(row31)

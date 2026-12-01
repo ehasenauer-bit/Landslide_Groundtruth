@@ -2150,6 +2150,7 @@ class Viewer3DTab(QWidget):
         self._busy(True)
         self._log("Exporting instant-flip 3D web viewer (rendering imagery, "
                   "reading DEM)…")
+        self._csv_note = ""
         try:
             html = self._build_web_viewer(web3d_export, scene_crs, extent,
                                           before, after)
@@ -2191,6 +2192,9 @@ class Viewer3DTab(QWidget):
         self.iface.messageBar().pushInfo(
             "3D viewer", "Opened the instant-flip 3D viewer in your browser — "
             "orbit freely; Space or the buttons flip before/after with no loading.")
+        # Pushed last, so it shows over the message above.
+        if self._csv_note:
+            self._warn(self._csv_note)
 
 
     def _viewer_stem(self):
@@ -2388,8 +2392,13 @@ class Viewer3DTab(QWidget):
         named <Event ID>_remote_sensing.csv, and how each source was searched
         (for imagery_details.txt). where: (lon, lat) of the figure's centre, for
         an older project's SAR in the shared folder (see _used_files). None on any
-        failure -- the viewer still exports, just with its CSV button greyed out."""
+        failure -- the viewer still exports, just with its CSV button greyed out.
+        Either way the button is greyed, _csv_note says why, and the export
+        warns with it: only the log used to, so the greyed button was the first
+        anyone heard (Valdez, 2026-12-01)."""
         from . import scene_manifest as sm
+        self._csv_note = ""
+        greyed = "The viewer was exported, but its Export metadata CSV button is greyed out: "
         try:
             det = getattr(self.dock, "detection", None)
             event_id = (getattr(det, "event_id", "") or "") if det is not None else ""
@@ -2410,7 +2419,12 @@ class Viewer3DTab(QWidget):
                                   extents={p: self._raster_lonlat_box(p) for p in sar})
             cfg = sm.payload(sections, self._csv_event_id(event_id))
         except Exception as e:
-            self._log(f"Metadata CSV skipped ({type(e).__name__}: {e}).")
+            import traceback
+            self._log(f"Metadata CSV skipped ({type(e).__name__}: {e}).\n"
+                      + traceback.format_exc().rstrip())
+            self._csv_note = (greyed + f"listing the project's scenes failed "
+                              f"({type(e).__name__}: {e}). The traceback is in the 3D "
+                              "tab's log.")
             return None
         if cfg["n"]:
             self._log(f"Metadata CSV: {cfg['n']} scene(s) — {', '.join(cfg['tables'])}.")
@@ -2418,6 +2432,8 @@ class Viewer3DTab(QWidget):
             self._log("Metadata CSV: no layer in this project is a downloaded scene and "
                       f"{self.dock.results_dir()} holds none — the page's CSV button is "
                       "greyed out.")
+            self._csv_note = (greyed + "no layer in this project is a downloaded scene, "
+                              "and the project folder holds none.")
         return cfg
 
     def _used_files(self, before, after, where=None):
