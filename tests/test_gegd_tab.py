@@ -9,7 +9,7 @@ slip shows, against a local mini-WFS that answers from the SYNTHETIC fixtures in
 tests/fixtures/gegd/ with a DUMMY key. The real GEGD key is never read.
 
 What it pins:
-  * the dock has seven tabs, Maxar VHR (GEGD) right after PlanetScope;
+  * the dock has six tabs, Maxar VHR (GEGD) right after PlanetScope;
   * building the tab (and its deferred restore) never calls authManager();
   * the persisted widget set, and its defaults;
   * 'Use it in every tab' fills the tab, and the origin is the detection's (with
@@ -246,8 +246,8 @@ tab = dock.gegd_tab
 check("the tab is a GegdTab", isinstance(tab, GegdTab))
 tabs = dock.findChild(QTabWidget)
 names = [tabs.tabText(i) for i in range(tabs.count())]
-check(f"7 tabs, Maxar VHR (GEGD) right after PlanetScope ({names})",
-      len(names) == 7 and names.index("Maxar VHR (GEGD)") == names.index("PlanetScope") + 1)
+check(f"6 tabs, Maxar VHR (GEGD) right after PlanetScope ({names})",
+      len(names) == 6 and names.index("Maxar VHR (GEGD)") == names.index("PlanetScope") + 1)
 
 # now the password store may open: isolated, helper off BEFORE the master password
 am = QgsApplication.authManager()
@@ -268,7 +268,7 @@ EXPECT = {
     "gegd/show_visual_check", "gegd/sun_min_spin", "gegd/cloud_max_spin",
     "gegd/sensor_checks/GE01", "gegd/sensor_checks/WV01", "gegd/sensor_checks/WV02",
     "gegd/sensor_checks/WV03", "gegd/sensor_checks/other", "gegd/third_party_check",
-    "gegd/auto_stream_check", "gegd/show_outlines_check",
+    "gegd/footprint_check",
 }
 keys = {k for k, _w in dock.project_state._widgets if k.startswith("gegd/")}
 check(f"persisted widget set is exactly the pinned one (extra {sorted(keys - EXPECT)}, "
@@ -282,11 +282,12 @@ defaults = (d["gegd/radius_spin"].value(), d["gegd/pre_days_spin"].value(),
             d["gegd/show_visual_check"].isChecked(), d["gegd/sun_min_spin"].value(),
             d["gegd/cloud_max_spin"].value(),
             all(cb.isChecked() for cb in tab.sensor_checks.values()),
-            d["gegd/third_party_check"].isChecked(), d["gegd/auto_stream_check"].isChecked(),
-            d["gegd/show_outlines_check"].isChecked())
+            d["gegd/third_party_check"].isChecked(), d["gegd/footprint_check"].isChecked())
 check(f"defaults 5 km / 365 d / 90 d / 30° / visual on / 15° / 100% (no strip-cloud cap) / "
-      f"all sensors / no third-party / auto-stream / outlines shown ({defaults})",
-      defaults == (5.0, 365, 90, 30.0, True, 15.0, 100, True, False, True, True))
+      f"all sensors / no third-party / footprints off ({defaults})",
+      defaults == (5.0, 365, 90, 30.0, True, 15.0, 100, True, False, False))
+check("there is no 'stream as soon as Search finishes' option (Stream picks only)",
+      not hasattr(tab, "auto_stream_check"))
 
 print("\n=== results go beside the project ===")
 # The unsaved-project fallback is <tools folder>/out/interactive (dock.shared_dir);
@@ -309,7 +310,6 @@ bad = [f for f in sorted(os.listdir(PLUG)) if f.startswith("gegd_") and f.endswi
 check(f"no gegd_*.py reads the Environment output field (offenders: {bad})", not bad)
 
 print("\n=== 'Use it in every tab' fills the tab; origin time handling ===")
-dock.det_id_edit.setText("AK2026-0808")
 # What a user typing 13:00:42 into the UTC field produces: the wall clock, LocalTime spec.
 dock.det_time_edit.setDateTime(QDateTime(QDate(2026, 8, 8), QTime(13, 0, 42)))
 dock.det_lat_edit.setText("60.0265")
@@ -322,10 +322,11 @@ check(f"lat/lon/radius filled ({tab.lat_edit.text()}, {tab.lon_edit.text()}, "
 origin, det = tab._origin_utc()
 check(f"matching detection: origin keeps its seconds, as aware UTC ({origin.isoformat()})",
       det is not None and origin == datetime(2026, 8, 8, 13, 0, 42, tzinfo=timezone.utc))
-check(f"event id is the detection's ({tab._event_id()})", tab._event_id() == "AK2026-0808")
+check(f"event id is the detection's, its origin time to the minute ({tab._event_id()})",
+      tab._event_id() == "20260808_1300" and dock.det_id_edit.text() == "20260808_1300")
 lbl = tab._event_label.text()
 check("event line names the record and spells out Alaska time",
-      "AK2026-0808" in lbl and "AKDT" in lbl)
+      "20260808_1300" in lbl and "AKDT" in lbl)
 tab.lat_edit.setText("61.0")                   # no longer the detection's place
 origin2, det2 = tab._origin_utc()
 check(f"unmatched: 'No detection record matches', origin = field wall clock as UTC "
@@ -369,7 +370,8 @@ pump(0.3)
 check("no key -> 'No … GEGD Pro key is stored' and no request",
       "key is stored" in tab._summary_label.text() and n_requests() == n0)
 
-print("\n=== Save key, Search: the ★ pair, footprints, streams ===")
+print("\n=== Save key, Search: the ★ pair; Stream picks; footprints ===")
+from landslide_groundtruth.gegd_tab import COLUMNS as GCOLS            # noqa: E402
 tab.key_edit.setText(DUMMY)
 tab._save_key()
 check("Save key stores it and clears the field", gegd_auth.has_key() and tab.key_edit.text() == "")
@@ -411,23 +413,49 @@ check(f"table: 7 columns; exactly the two ★ rows, both ticked ({starred})",
       and all(tab._table.item(i, 0).checkState() == Qt.CheckState.Checked for i in starred)
       and sum(tab._table.item(i, 0).checkState() == Qt.CheckState.Checked
               for i in range(tab._table.rowCount())) == 2)
+heads = [tab._table.horizontalHeaderItem(c).text() for c in range(tab._table.columnCount())]
+check(f"AOI cover is the column right of the date ({heads})",
+      heads == list(GCOLS) and heads[1:3] == ["Date UTC (Δd)", "AOI cover"])
+c_cover = GCOLS.index("AOI cover")
+check("… and holds the cover, not the sensor",
+      all(tab._table.item(i, c_cover).text().split("%")[0].isdigit()
+          for i in range(tab._table.rowCount())))
 stereo_rows = [i for i, r in enumerate(tab._row_strips) if r.stereo]
 check("stereo mates carry a badge", stereo_rows and all(
-    "stereo" in tab._table.item(i, 2).text() for i in stereo_rows))
+    "stereo" in tab._table.item(i, GCOLS.index("Sensor")).text() for i in stereo_rows))
 tip = tab._table.item(0, 0).toolTip()
 check("row tooltip: Alaska time, the 50 m shift line, featureId",
       "AKDT" in tip and "50 m" in tip and "featureId" in tip)
+
+
+def kinds_on_map(*kinds):
+    return [l for l in project.mapLayers().values() if gegd_layers.get_prop(l, "kind") in kinds]
+
+
+check("Search streams nothing by itself: no stream layer until Stream picks",
+      not tab._stream_layers and not kinds_on_map("stream") and tab._compare == (None, None))
+check("footprints are off by default: no footprint or search-circle layer after Search",
+      tab._footprint_layer is None and tab._aoi_layer is None
+      and not kinds_on_map("footprints", "aoi"))
+n0 = n_requests()
+tab._stream_picks()
+streams = list(tab._stream_layers)
+names = [l.name() for l in streams]
+check(f"Stream picks streams the ticked ★ pair ({names})",
+      names == ["Maxar before · 2026-08-01 WV01 · ONA 30° (stream)",
+                "Maxar after · 2026-08-26 WV02 · ONA 20° (stream)"])
+_box = gegd_layers.clip_rect(tab._search["lat"], tab._search["lon"], tab._search["r_km"],
+                             streams[0].crs())
+check("each stream is clipped to the search box (no tiles fetched outside it)",
+      all(l.extent() == _box and gegd_layers.stored_clip(l) == _box for l in streams))
+tab.footprint_check.setChecked(True)
 fp, aoi = tab._footprint_layer, tab._aoi_layer
-check("footprints and search circle are on the map (memory layers, tagged)",
+check("ticking the box draws the footprints and search circle (memory layers, tagged), "
+      "with no request",
       fp is not None and aoi is not None and fp.featureCount() == len(tab._row_strips)
       and gegd_layers.get_prop(fp, "kind") == "footprints"
       and gegd_layers.get_prop(aoi, "kind") == "aoi"
-      and project.mapLayer(fp.id()) is not None)
-streams = list(tab._stream_layers)
-names = [l.name() for l in streams]
-check(f"the ★ pair streamed ({names})",
-      names == ["Maxar before · 2026-08-01 WV01 · ONA 30° (stream)",
-                "Maxar after · 2026-08-26 WV02 · ONA 20° (stream)"])
+      and project.mapLayer(fp.id()) is not None and n_requests() == n0)
 check("stream names carry no _pre_/_post_ token (3D never pairs them)",
       not any(re.search(r"_(pre|post)_", n) for n in names))
 srcs = [l.source() for l in streams]
@@ -466,7 +494,7 @@ check("after is above before in the layer tree, both visible",
 check(f"the search-area folder is above the stream folder ({root_groups()})", outlines_on_top())
 check("rights metadata names Vantor and AEC internal use",
       "Vantor" in " ".join(a.metadata().rights()) and "AEC internal" in " ".join(a.metadata().rights()))
-SJ = os.path.join(PROJ, "gegd", "AK2026-0808", "search.json")
+SJ = os.path.join(PROJ, "gegd", "20260808_1300", "search.json")
 check("search.json written beside the project", os.path.isfile(SJ))
 sj = open(SJ, encoding="utf-8").read() if os.path.isfile(SJ) else ""
 check("search.json holds no key", sj and DUMMY not in sj)
@@ -500,13 +528,19 @@ gegd_net.fetch = _real_fetch
 check("back to ★ 08-01 → 08-26", tab._ranked.star_pre.strip.label == "2026-08-01 WV01"
       and tab._ranked.star_post.strip.label == "2026-08-26 WV02")
 
-print("\n=== Flip ===")
+print("\n=== comparing: the after strip is on top, so switching it off shows the before ===")
+def toggle_after():
+    """What the user does in the Layers panel now the Flip button is gone."""
+    n = root.findLayer(tab._compare[1].id())
+    n.setItemVisibilityChecked(not n.itemVisibilityChecked())
 b, a = tab._compare
 node_a = root.findLayer(a.id())
-tab._flip()
-check("Flip hides the after strip", not node_a.itemVisibilityChecked())
-tab._flip()
-check("Flip again shows it", node_a.itemVisibilityChecked())
+check("no Flip button or method is left on the tab",
+      not hasattr(tab, "flip_btn") and not hasattr(tab, "_flip"))
+toggle_after()
+check("switching the after strip off hides it", not node_a.itemVisibilityChecked())
+toggle_after()
+check("… and on again shows it", node_a.itemVisibilityChecked())
 
 print("\n=== Stream picks replaces only the previous streams ===")
 other = QgsVectorLayer("Point?crs=EPSG:4326", "another tab's layer", "memory")
@@ -546,11 +580,11 @@ check(f"double-click on a BEFORE row ({label_b}): it is the shown before-strip, 
       "below the after-strip (after stays on top)",
       label_b in b.name() and ids.index(a.id()) + 1 == ids.index(b.id())
       and top_visible_stream() == a.id() and len(tab._stream_layers) == 5)
-tab._flip()
-check("Flip still works: hiding the after-strip reveals the new before-strip",
+toggle_after()
+check("stacking still works: hiding the after-strip reveals the new before-strip",
       top_visible_stream() == b.id())
-tab._flip()
-check("… and Flip again puts the after-strip back on top", top_visible_stream() == a.id())
+toggle_after()
+check("… and showing it again puts the after-strip back on top", top_visible_stream() == a.id())
 row31 = next(i for i, r in enumerate(tab._row_strips) if r.strip.label == "2026-08-31 WV02")
 tab._on_double_click(tab._table.item(row31, 1))      # streamed already, switched off
 b2, a2 = tab._compare
@@ -558,9 +592,9 @@ ids = [n.layerId() for n in root.findLayers()]
 check("double-click on a strip already streamed: no duplicate, it moves to the top and shows",
       len(tab._stream_layers) == 5 and "2026-08-31" in a2.name() and b2 is b
       and top_visible_stream() == a2.id() and ids.index(a2.id()) < ids.index(b2.id()))
-tab._flip()
-check("… and Flip reveals the before-strip under it", top_visible_stream() == b2.id())
-tab._flip()
+toggle_after()
+check("… and hiding it reveals the before-strip under it", top_visible_stream() == b2.id())
+toggle_after()
 tab._on_double_click(tab._table.item(rowb, 1))
 check("double-clicking the shown before-strip again changes nothing",
       len(tab._stream_layers) == 5 and tab._compare == (b2, a2))
@@ -568,32 +602,34 @@ check(f"the search-area folder is still above the stream folder ({root_groups()}
       outlines_on_top())
 
 print("\n=== streamed strips in the 3D viewer's metadata CSV ===")
-from landslide_groundtruth.gegd_tab import COLUMNS as GCOLS            # noqa: E402
 from landslide_groundtruth import scene_manifest as SM                 # noqa: E402
-cells = tab.strip_cells(tab._row_strips[row31].strip.feature_id)
-check("strip_cells gives exactly the table's cells for a strip",
-      cells is not None and [cells[h] for h in GCOLS]
-      == [tab._table.item(row31, c).text() for c in range(len(GCOLS))])
-check("… plus its side and gap", cells["side"] == tab._row_strips[row31].side
-      and cells["gap_days"] == tab._row_strips[row31].gap_days)
-check("a strip the search does not list is None", tab.strip_cells("not-a-strip") is None)
 v3d = dock.viewer3d_tab
-mrows = v3d._maxar_scene_rows([b2], [a2], "AK2099-0001")
-mfids = sorted(r["Scene ID"] for r in mrows)
-check(f"one row per streamed strip ({len(mrows)}/{len(tab._stream_layers)})",
-      mfids == sorted({gegd_layers.get_prop(l, "fid") for l in tab._stream_layers}))
-r31 = next((r for r in mrows if r["Scene ID"] == gegd_layers.get_prop(a2, "fid")), {})
-check(f"the draped strips are marked ({r31.get('In 3D viewer')})",
-      r31.get("In 3D viewer") == "After" and sum(bool(r["In 3D viewer"]) for r in mrows) == 2)
-check(f"a row carries the Maxar table's Sun / cover / cloud ({r31.get('Sun°')}, "
-      f"{r31.get('Coverage (% AOI)')}, {r31.get('Strip cloud %')})",
-      r31.get("Tab") == SM.TAB_MAXAR and r31.get("Sun°") == cells["Sun°"]
-      and r31.get("Strip cloud %") == cells["Strip cloud %"]
-      and r31.get("Coverage (% AOI)") == cells["AOI cover"].replace("%", "", 1)
-      and r31.get("Date (UTC)", "").startswith("2026-08-31"))
+streams = v3d._maxar_streams([b2], [a2])
+check(f"one entry per streamed strip ({len(streams)}/{len(tab._stream_layers)})",
+      sorted(s["fid"] for s in streams)
+      == sorted({gegd_layers.get_prop(l, "fid") for l in tab._stream_layers}))
+check("the figure's two strips, and only they, are in_figure",
+      {s["fid"] for s in streams if s["in_figure"]}
+      == {gegd_layers.get_prop(b2, "fid"), gegd_layers.get_prop(a2, "fid")})
+mx = SM.collect(dock.results_dir(), "AK2099-0001", viewer={"Before": [], "After": []},
+                maxar=streams).get("maxar", [])
+s31 = tab._row_strips[row31].strip
+r31 = next((r for r in mx if r["scene_id"] == (s31.catalog_id or s31.feature_id)), {})
+check(f"the Maxar table holds every strip streamed into the project ({len(mx)}/{len(streams)})",
+      len(mx) == len(streams) == len(tab._stream_layers))
+check(f"a row is the strip's catalog ID, time and archive ({r31.get('scene_id')})",
+      r31.get("acquired_utc", "").startswith("2026-08-31")
+      and r31.get("archive") == SM.ARCHIVE_GEGD
+      and r31.get("dataset") == "Maxar:FinishedFeature"
+      and r31.get("event_id") == "AK2099-0001")
+check("… and how the strip was searched", r31.get("_search", "").startswith("within "))
 csv_cfg = v3d._scene_csv([b2], [a2])
-check("the viewer's CSV payload lists them", csv_cfg is not None and csv_cfg["n"] >= len(mrows)
-      and csv_cfg["csv"].startswith(",".join(SM.COLUMNS[:3])))
+check("the viewer's CSV payload has the Maxar rows, and its search line",
+      csv_cfg is not None and "Maxar / WorldView" in csv_cfg["tables"]
+      and "Maxar:FinishedFeature" in csv_cfg["csv"]
+      and any(l.startswith("Maxar / WorldView: within") for l in csv_cfg["searches"]))
+check(f"the CSV is named for the Detection's event ID ({csv_cfg and csv_cfg['name']})",
+      csv_cfg is not None and csv_cfg["name"] == "20260808_1300_remote_sensing.csv")
 
 print("\n=== table and footprints select each other ===")
 tab._table.selectRow(row31)
@@ -621,24 +657,33 @@ check("Clear selection empties both the table and the map selection",
       not tab._table.selectionModel().selectedRows()
       and tab._footprint_layer.selectedFeatureCount() == 0
       and not tab._detail_label.text())
-fp_node = project.layerTreeRoot().findLayer(tab._footprint_layer.id())
-aoi_node = project.layerTreeRoot().findLayer(tab._aoi_layer.id())
+fp_id, aoi_id = tab._footprint_layer.id(), tab._aoi_layer.id()
 tab._table.selectRow(row31)
 n0 = n_requests()
-tab.show_outlines_check.setChecked(False)
-check("unticking hides the footprints and the search circle, and clears the selection",
-      not fp_node.itemVisibilityChecked() and not aoi_node.itemVisibilityChecked()
-      and tab._footprint_layer.selectedFeatureCount() == 0
-      and not tab._table.selectionModel().selectedRows())
-tab._rerank_now()                       # rebuilds the footprint layer
-fp_node = project.layerTreeRoot().findLayer(tab._footprint_layer.id())
-check("a rebuilt footprint layer stays hidden while the box is unticked",
-      not fp_node.itemVisibilityChecked())
-tab.show_outlines_check.setChecked(True)
-aoi_node = project.layerTreeRoot().findLayer(tab._aoi_layer.id())
-check("ticking shows both again", fp_node.itemVisibilityChecked()
-      and aoi_node.itemVisibilityChecked())
-check("hiding and showing outlines costs no requests", n_requests() == n0)
+n_live = len(tab._stream_layers)
+tab.footprint_check.setChecked(False)
+check("unticking removes the footprints and the search circle from the map (and their "
+      "folder), like the Sentinel-2 / PlanetScope boxes",
+      project.mapLayer(fp_id) is None and project.mapLayer(aoi_id) is None
+      and tab._footprint_layer is None and tab._aoi_layer is None
+      and not kinds_on_map("footprints", "aoi")
+      and not any(n.endswith("search area") for n in root_groups()))
+check("… and leaves every stream alone",
+      len(tab._stream_layers) == n_live
+      and all(project.mapLayer(l.id()) is not None for l in tab._stream_layers))
+tab._rerank_now()
+check("a re-rank while unticked draws none", tab._footprint_layer is None
+      and not kinds_on_map("footprints", "aoi"))
+tab._table.selectRow(row31)
+tab.footprint_check.setChecked(True)
+fid31 = tab._row_strips[row31].strip.feature_id
+check("ticking draws both again, above the strips, with the selected row highlighted",
+      tab._footprint_layer is not None and tab._aoi_layer is not None and outlines_on_top()
+      and [f["feature_id"] for f in tab._footprint_layer.selectedFeatures()] == [fid31])
+tab._rerank_now()
+check("while ticked they stay on through a re-rank", tab._footprint_layer is not None
+      and len(kinds_on_map("footprints")) == 1 and len(kinds_on_map("aoi")) == 1)
+check("toggling footprints costs no requests", n_requests() == n0)
 
 print("\n=== a failed search keeps the table ===")
 before_rows = [r.strip.feature_id for r in tab._row_strips]
@@ -746,10 +791,43 @@ project.clear(); pump()
 project.read(os.path.join(PROJ, "Iliamna.qgz"))
 ok = wait_until(lambda: tab._ranked is not None and len(tab._stream_layers) == n_streams, 10)
 check(f"stream layers handed back by custom property ({len(tab._stream_layers)}/{n_streams})", ok)
+check("… and clipped to their search box again (QGIS reopens them at world extent)",
+      tab._stream_layers and all(
+          gegd_layers.stored_clip(l) is not None and l.extent() == gegd_layers.stored_clip(l)
+          for l in tab._stream_layers))
+_s = tab._stream_layers[0]
+_s.reload()                                  # QGIS 4: back to the whole world, no signal
+tab._on_render_starting()
+check("a render puts the clip back after reload() (F5 in QGIS 4)",
+      _s.extent() == gegd_layers.stored_clip(_s))
 check(f"the compare pair is the one on screen before the reopen ({pair_names})",
       None not in tab._compare and tuple(l.name() for l in tab._compare) == pair_names)
 check("the table came back from search.json",
       [r.strip.feature_id for r in tab._row_strips] == before_rows)
+check("saved with footprints ticked: the box comes back ticked, and so do they (one of each)",
+      tab.footprint_check.isChecked() and tab._footprint_layer is not None
+      and len(kinds_on_map("footprints")) == 1 and len(kinds_on_map("aoi")) == 1)
+# A project saved before 1.0.1: footprint layers in it (they were always on), no
+# footprint_check entry, and the retired auto_stream_check entry still there.
+from landslide_groundtruth import project_state as PS                 # noqa: E402
+_ps = dock.project_state
+_all_widgets = _ps._widgets
+_ps._widgets = [(k, w) for k, w in _all_widgets if k != "gegd/footprint_check"]
+project.removeEntry(PS.SCOPE, "gegd/footprint_check")   # save() would write it back
+project.writeEntry(PS.SCOPE, "gegd/auto_stream_check", "1")
+project.write(os.path.join(PROJ, "Iliamna.qgz"))
+_ps._widgets = _all_widgets
+check("(the simulated old project really has footprints and no footprint_check entry)",
+      len(kinds_on_map("footprints")) == 1
+      and not project.readEntry(PS.SCOPE, "gegd/footprint_check", "")[1])
+project.clear(); pump()
+project.read(os.path.join(PROJ, "Iliamna.qgz"))
+ok = wait_until(lambda: tab._ranked is not None and len(tab._stream_layers) == n_streams, 10)
+check("a pre-1.0.1 project opens with the box unticked and its footprint layers removed; "
+      "the streams stay",
+      ok and not tab.footprint_check.isChecked() and tab._footprint_layer is None
+      and not kinds_on_map("footprints", "aoi") and len(kinds_on_map("stream")) == n_streams)
+n_streams = len(kinds_on_map("stream"))
 import zipfile
 with zipfile.ZipFile(os.path.join(PROJ, "Iliamna.qgz")) as z:
     blob = b"".join(z.read(n) for n in z.namelist())
@@ -781,6 +859,8 @@ labels = [r.strip.label for r in tab._row_strips]
 check(f"Knik: the 09-02 post is listed and ★ ({labels})",
       "2026-09-02 WV03" in labels and tab._ranked.star_post is not None
       and tab._ranked.star_post.strip.label == "2026-09-02 WV03")
+check("… and not streamed: a saved auto_stream_check entry streams nothing",
+      len(kinds_on_map("stream")) == n_streams and not kinds_on_map("footprints", "aoi"))
 check("… and the pre side says where the nearest earlier strip is (one extra request)",
       "nearest earlier strip 2026-05-02" in txt and n_requests() - n0 == 2)
 MODE["fail_nearest"] = True
@@ -811,7 +891,8 @@ ing = api.Strip(feature_id="00000000-0000-4000-8000-0000000000ee", acq_utc=ref.a
 r_ing = R.rank([ing], R._utc("2026-08-08T13:00:00Z"), 61.15, -148.25, 5.0).post[0]
 items = tab._row_items(r_ing)
 check("a strip ingested on request carries 'ingested' in the Sensor column and its tooltip",
-      "ingested" in items[2].text() and "Ingested on request" in items[2].toolTip())
+      "ingested" in items[GCOLS.index("Sensor")].text()
+      and "Ingested on request" in items[GCOLS.index("Sensor")].toolTip())
 
 print("\n=== teardown cancels a search in flight ===")
 tab.lat_edit.setText("60.0265"); tab.lon_edit.setText("-153.0559")

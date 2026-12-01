@@ -40,7 +40,7 @@ from qgis.PyQt.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel, QLineEdit,
     QPushButton, QComboBox, QDoubleSpinBox, QDateTimeEdit, QCheckBox,
     QProgressBar, QPlainTextEdit, QTableWidget, QTableWidgetItem, QSplitter,
-    QScrollArea, QGridLayout, QToolButton, QSlider,
+    QScrollArea, QGridLayout, QToolButton, QSlider, QSizePolicy,
 )
 from qgis.core import (
     QgsProject, QgsApplication, QgsRasterLayer, QgsVectorLayer, QgsRectangle,
@@ -52,6 +52,8 @@ from qgis.PyQt.QtCore import QMetaType
 
 from .task import PipelineTask
 from .flow_layout import FlowRow
+from .step_box import step_box, tinted
+from .table_fit import bound_height, fit_rows
 from . import coord_paste
 from . import layer_group as lg
 from . import planet_keystore
@@ -62,6 +64,9 @@ from . import planet_keystore
 TILE_HASH_URL = "https://tiles.planet.com/data/v1/layers"
 TILE_XYZ_URL = "https://tiles{shard}.planet.com/data/v1/layers/{hash}/{{z}}/{{x}}/{{y}}"
 ITEM_TYPE = "PSScene"
+# The search box a tile preview is clipped to, stored on the layer (layer CRS,
+# "xmin,ymin,xmax,ymax"): QGIS does not save a layer's extent (see _clip_preview).
+CLIP_PROP = "landslide/planet_clip"
 
 # Planet account login (mirrors the `planet` SDK's PlanetLegacyAuthClient.login):
 # POST {email, password} as JSON and get back a JSON body {"token": "<jwt>"}, whose
@@ -79,66 +84,18 @@ STATUS_COLORS = {
     "warn": "#e65100", "info": "palette(mid)",
 }
 
-# Planet's brand palette, pulled from the official qgis-planet-plugin (its logo
-# SVGs + .ui stylesheets): teal accent, navy header, near-black ink. Used to give
-# this tab the Planet Explorer look instead of the plain QGIS widget theme.
-TEAL = "#009da5"        # primary accent / call-to-action buttons (rgb 0,157,165)
-TEAL_DARK = "#0b7c82"   # button hover / pressed
-NAVY = "#1e3967"        # table header background
-INK = "#27282a"         # near-black (rgb 39,40,42)
-
-# One stylesheet applied to the whole PlanetTab (and only it — the Sentinel-2 /
-# Landsat tab keeps the native QGIS look). Accent colours are explicit so they
-# read on both light and dark QGIS themes; structural colours use the palette().
-THEME_QSS = f"""
-QLabel#section {{ color: {TEAL}; font-weight: 600; padding-top: 2px; }}
-QPushButton#primary {{
-    background-color: {TEAL}; color: white; border: none;
-    border-radius: 4px; padding: 6px 14px; font-weight: 600;
-}}
-QPushButton#primary:hover {{ background-color: {TEAL_DARK}; }}
-QPushButton#primary:disabled {{ background-color: #9cc7ca; color: #eef4f4; }}
-QPushButton {{ border-radius: 4px; padding: 5px 10px; }}
-QLineEdit, QComboBox, QDoubleSpinBox, QDateTimeEdit {{
-    border: 1px solid palette(mid); border-radius: 4px; padding: 3px 6px;
-}}
-/* Styling a QComboBox makes Qt drop the native popup for one that grows to fit
-   EVERY item — with a ledger of orders that runs off the bottom of the screen and
-   can't be scrolled. combobox-popup: 0 restores the list-view popup, which honours
-   setMaxVisibleItems() and gives it a scrollbar. */
-QComboBox {{ combobox-popup: 0; }}
-QComboBox QAbstractItemView {{
-    border: 1px solid palette(mid); selection-background-color: {TEAL};
-    selection-color: white;
-}}
-QLineEdit:focus, QComboBox:focus, QDoubleSpinBox:focus, QDateTimeEdit:focus {{
-    border: 1px solid {TEAL};
-}}
-QToolButton {{
-    border: 1px solid palette(mid); border-radius: 6px;
-    padding: 4px; background: palette(base);
-}}
-QToolButton:hover {{ border: 1px solid {TEAL}; }}
-QHeaderView::section {{
-    background: {NAVY}; color: white; padding: 4px 6px;
-    border: none; font-weight: 600;
-}}
-QProgressBar {{ border: 1px solid palette(mid); border-radius: 4px; text-align: center; }}
-QProgressBar::chunk {{ background-color: {TEAL}; border-radius: 3px; }}
-QSlider::groove:horizontal {{ height: 4px; background: palette(mid); border-radius: 2px; }}
-QSlider::sub-page:horizontal {{ background: {TEAL}; border-radius: 2px; }}
-QSlider::handle:horizontal {{
-    background: {TEAL}; width: 14px; margin: -6px 0; border-radius: 7px;
-}}
-"""
+# The tab used to carry its own Planet-Explorer stylesheet (teal buttons, navy
+# table header). Removed 2026-11-11 at Ethan's request: every tab now has the
+# same native look, and the step tints (theme.STEP_TINTS) do the dividing.
 
 # table row tints, matching the Sentinel tab (pre = blue, post = green), plus the
-# AOI-cloud thresholds/colours so the "Cloud" number reads identically to the
-# Sentinel/Landsat tab's (dock.py is the single source of truth for both).
+# cloud/coverage thresholds and colours so the "Cloud" and "Coverage" numbers read
+# identically to the Sentinel/Landsat tab's (theme.py, re-exported by dock.py, is
+# the single source of truth for both).
 from .dock import (  # noqa: E402
     PRE_BG, POST_BG, ROW_FG, MUTED_FG,
-    CLOUD_GREEN_MAX, CLOUD_AMBER_MAX,
-    CLOUD_CLEAR, CLOUD_SOME, CLOUD_HEAVY, CLOUD_UNKNOWN,
+    CLOUD_GREEN_MAX, CLOUD_AMBER_MAX, COVER_GREEN_MIN, COVER_AMBER_MIN,
+    cloud_color, coverage_color,
 )
 
 # auto-resume wait after a Render-detail order times out, and a cap on how many
@@ -185,27 +142,47 @@ class PlanetTab(QWidget):
         self._resume_timer.setSingleShot(True)
         self._resume_timer.timeout.connect(self._auto_resume_fire)
         self._build_ui()
+        # Tile previews lose their AOI clip on a project reopen and on QGIS 4's
+        # reload(); put it back (see _clip_preview). Undone in teardown.
+        self._clip_signals = [(QgsProject.instance().readProject, self._reclip_previews)]
+        render_starting = getattr(self.canvas, "renderStarting", None)   # tests: a stub
+        if render_starting is not None:
+            self._clip_signals.append((render_starting, self._reclip_previews))
+        for signal, slot in self._clip_signals:
+            signal.connect(slot)
 
     # ---------- UI ----------
     def _build_ui(self):
         self.setObjectName("planetTab")
-        self.setStyleSheet(THEME_QSS)
         root = QVBoxLayout(self)
         root.setSpacing(8)
 
-        intro = QLabel(
-            "Preview scenes at full resolution straight on the map — no order "
-            "placed, no quota used. (Ordering into the review package comes later.)")
-        intro.setWordWrap(True)
-        intro.setStyleSheet("QLabel { color: palette(mid); }")
-        root.addWidget(intro)
+        # Top to bottom in the order the work is done, each box tinted for its
+        # step (theme.STEP_TINTS), as on the Sentinel-2 tab:
+        #   Planet Labs account (setup) / Event + Search window (inputs) /
+        #   the button row / Scene filters + SR detail rendering (options) /
+        #   Candidate scenes, gallery, preview (results) / Advanced / Log.
+        # The groups are built in code order but ADDED in that order, at the end.
+        self._group_frames = {}
+        help_toggle = self.dock.help_toggle
+        head = QHBoxLayout()
+        head.addStretch(1)
+        head.addWidget(help_toggle.button())
+        root.addLayout(head)
+        root.addWidget(help_toggle.label(
+            "Search is free, and Preview on map streams the ticked scenes at "
+            "full resolution with no order placed. Only Render detail places a "
+            "Planet order and uses quota."))
 
         # --- Planet account login (drop-down) ---
-        root.addWidget(self._build_login_box())
+        login_frame = tinted("setup", self._build_login_box())
+        # Rarely changed: the timed-out-order policy.
+        adv_form = self._options_group("Advanced", step="advanced")
 
         # --- Event (drop-down) — own copy; the button pulls from the other tab ---
         # "and", not "&": a group-box title takes & as a mnemonic marker too
-        form = self._options_group(root, "Event location and time", collapsed=False)
+        form = self._options_group("Event location and time", collapsed=False,
+                                   step="inputs")
         self.lat_edit = QLineEdit()
         self.lat_edit.setPlaceholderText("e.g. 59.906992  (or paste '59.9070, -149.8233')")
         self.lon_edit = QLineEdit()
@@ -219,6 +196,10 @@ class PlanetTab(QWidget):
         self.radius_spin.setSingleStep(0.5)
         self.radius_spin.setValue(5.0)
         self.radius_spin.setSuffix(" km")
+        self.radius_spin.setToolTip(
+            "How far around the epicentre to search. 'Use it in every tab' in "
+            "the Detection box sets this to 10 km.")
+        # Search radius stays in the event box (Ethan, 2026-11-11): it is the AOI.
         form.addRow("Search radius", self.radius_spin)
 
         self.dt_edit = QDateTimeEdit()
@@ -236,7 +217,8 @@ class PlanetTab(QWidget):
         form.addRow(copy_btn)
 
         # --- Search window (drop-down) — what dates to look at, per event ---
-        form = self._options_group(root, "Search window", collapsed=False)
+        form = self._options_group("Search window", collapsed=True, step="inputs")
+        window_form = form
 
         # Window: how far before / after the event to search, as day sliders.
         self.pre_slider = QSlider(Qt.Orientation.Horizontal)
@@ -261,7 +243,7 @@ class PlanetTab(QWidget):
 
         # --- Scene filters (drop-down) — which acquisitions the search will consider ---
         # Planet-specific; these were the old Advanced options.
-        form = self._options_group(root, "Scene filters")
+        form = self._options_group("Scene filters")
 
         # Cloud cover as a teal slider, echoing Planet Explorer's slider filters.
         self.cloud_slider = QSlider(Qt.Orientation.Horizontal)
@@ -315,7 +297,10 @@ class PlanetTab(QWidget):
         # --- SR detail rendering (drop-down) — how the ordered reflectance is drawn ---
         # Everything in here is free to change after a render: the clips stay on disk,
         # so Re-tone re-draws them without another order (see _retone_detail).
-        form = self._options_group(root, "SR detail rendering")
+        # Defaults since 2026-11-11 (Ethan): HDR (highlights only), no S-curve, no
+        # auto-stretch, raw TOA + haze, no dBrightness layer. They are per-user
+        # QgsSettings, so a machine that already chose otherwise keeps its choice.
+        form = self._options_group("SR detail rendering")
 
         # Tone curve for the SR detail render. Both presets are detail-preserving; they
         # differ in WHAT they preserve, so this is a per-scene judgement call rather
@@ -328,11 +313,11 @@ class PlanetTab(QWidget):
         self.tone_combo.addItem("Highlight Optimized Natural Color — even detail, "
                                 "softer contrast", "natural")
         self.tone_combo.addItem("None — plain linear stretch, no tone shaping", "linear")
-        self.tone_combo.addItem("HDR (one global curve) — shadow AND snow detail at once",
-                                "hdr")
+        self.tone_combo.addItem("HDR (highlights only) — plain stretch on terrain, "
+                                "snow compressed", "hdr")
         self.tone_combo.setToolTip(
             "Tone curve applied to the raw surface reflectance by 'Render detail'.\n"
-            "• Highlight rolloff (knee) — THE DEFAULT. A plain linear stretch below "
+            "• Highlight rolloff (knee). A plain linear stretch below "
             "0.165 reflectance, so midtones and shadows (vegetation, wet rock, shadowed "
             "slope, moraine) are arithmetically IDENTICAL to an unstretched render, and "
             "only brighter pixels get compressed — nothing clips to flat white. The cost "
@@ -348,34 +333,35 @@ class PlanetTab(QWidget):
             "Bright ice clips to flat white, exactly as a naive stretch would — the point "
             "is to see the un-toned pixels. Honours the Manual stretch below, but not "
             "Auto-stretch or Contrast (neither applies).\n"
-            "• HDR (one global curve) — the rolloff curve with a log shadow lift on top, "
-            "fitted to the scene's own bright tail, so a frame with deep shadow AND sunlit "
-            "snow keeps detail at BOTH ends in one image. Nothing in the chain clips: no "
-            "pixel comes out pure black or pure white, on any scene. The white point is "
-            "fitted from the scene unless you set it in Manual stretch; Auto-stretch and "
-            "the black point don't apply. The cost is global contrast — holding both ends "
-            "reads flatter than the rolloff does.\n"
+            "• HDR (highlights only) — THE DEFAULT. Below 0.165 reflectance the same plain linear "
+            "stretch as the rolloff and as 'None', so shadows and terrain read as they do "
+            "in Planet's own preview. Above it the highlights are compressed with a "
+            "rolloff fitted to reach white at the scene's own bright tail, so snow keeps "
+            "texture instead of blowing out (measured on a St. Elias frame: snow within 5 "
+            "DN of white fell from 51% under the rolloff to 1.5%). Shadows are NOT "
+            "lifted. The bright-tail anchor is fitted from the scene unless you set "
+            "'white' in Manual stretch; Auto-stretch and the black point don't apply.\n"
             "Stay on rolloff to read a scar on terrain with ice as context; switch to "
             "Natural Color when the feature is ON the ice, or to read the whole scene at "
             "once; pick None to check what the raw reflectance looks like unshaped. rolloff "
             "and Natural Color get a gentle S-curve contrast nudge (see 'Contrast' below) "
             "that cannot clip either end.\n"
             "Switching this after a render is FREE — see 'Re-tone'.")
-        tone_mode = self.settings.value("landslide/planet_tone", "knee", type=str)
+        tone_mode = self.settings.value("landslide/planet_tone", "hdr", type=str)
         idx = self.tone_combo.findData(tone_mode)
         self.tone_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.tone_combo.currentIndexChanged.connect(self._on_tone_changed)
         form.addRow("SR tone curve", self.tone_combo)
 
         # The gentle S-curve nudge both shaped curves get (run_single --planet-contrast,
-        # review_package.CONTRAST = 1.15). ON by default keeps every existing render
+        # review_package.CONTRAST = 1.15). ON keeps every pre-2026-11-11 render
         # byte-identical; OFF passes contrast 1.0 (identity). Greyed out for the None
         # curve, which never adds contrast.
         self.contrast_check = QCheckBox("Add S-curve contrast")
         self.contrast_check.setChecked(self.settings.value(
-            "landslide/planet_contrast_scurve", True, type=bool))
+            "landslide/planet_contrast_scurve", False, type=bool))
         self.contrast_check.setToolTip(
-            "ON (default): apply a gentle S-curve contrast nudge (strength 1.15, roughly a "
+            "ON: apply a gentle S-curve contrast nudge (strength 1.15, roughly a "
             "'+10' in photo-editor terms) to the Highlight rolloff and Natural Color "
             "renders. It pivots at mid-grey and pins BOTH ends, so it can never clip "
             "shadows to black or highlights to white.\n"
@@ -394,9 +380,9 @@ class PlanetTab(QWidget):
         # render it has today, byte for byte).
         self.autostretch_check = QCheckBox("Fit black/white points to an all-ice scene")
         self.autostretch_check.setChecked(self.settings.value(
-            "landslide/planet_autostretch", True, type=bool))
+            "landslide/planet_autostretch", False, type=bool))
         self.autostretch_check.setToolTip(
-            "ON (default): before rendering, measure the scene and derive the rolloff "
+            "ON: before rendering, measure the scene and derive the rolloff "
             "curve's black and white points from it — but ONLY when the scene has no dark "
             "end to protect.\n"
             "• Under 0.5% of the AOI below 0.165 reflectance (an all-ice frame): the "
@@ -423,9 +409,9 @@ class PlanetTab(QWidget):
         # detail (a Re-tone/Recall of an existing order can't apply it) and it USES QUOTA.
         self.toa_check = QCheckBox("Raw TOA + haze (skip Planet's SR correction)")
         self.toa_check.setChecked(self.settings.value(
-            "landslide/planet_toa", False, type=bool))
+            "landslide/planet_toa", True, type=bool))
         self.toa_check.setToolTip(
-            "OFF (default): order Surface Reflectance (analytic_sr_udm2) — Planet's own "
+            "OFF: order Surface Reflectance (analytic_sr_udm2) — Planet's own "
             "atmospheric correction.\n"
             "ON: order the DN 'analytic' product (analytic_udm2) and convert it to "
             "top-of-atmosphere reflectance with a dark-object haze removal here, skipping "
@@ -446,9 +432,9 @@ class PlanetTab(QWidget):
         # difference), so a one-sided render produces none.
         self.dbright_check = QCheckBox("Load brightness-change layer (dBrightness)")
         self.dbright_check.setChecked(self.settings.value(
-            "landslide/planet_dbright", True, type=bool))
+            "landslide/planet_dbright", False, type=bool))
         self.dbright_check.setToolTip(
-            "ON (default): alongside the before/after SR detail, load a dBrightness "
+            "ON: alongside the before/after SR detail, load a dBrightness "
             "change layer — the pre→post change in broadband albedo (the mean of the "
             "four SR bands), the same product the Sentinel-2/Landsat tab exports.\n"
             "It's styled to show ONLY where brightness DECREASED (blue = strong "
@@ -494,8 +480,8 @@ class PlanetTab(QWidget):
         srow.addWidget(self.white_spin, 1)
         form.addRow("Manual stretch", self._wrap(srow))
 
-        # --- Order handling (drop-down) — a set-once policy, hence collapsed ---
-        form = self._options_group(root, "Order handling")
+        # --- Order handling — a set-once policy, hence in Advanced ---
+        form = adv_form
 
         # What to do when a Render-detail order is still processing at the wait budget.
         # The order is already placed and paid for, so "resuming" only downloads it —
@@ -527,18 +513,17 @@ class PlanetTab(QWidget):
         # button its natural width and spills onto further lines instead.
         btn_row = FlowRow()
         self.search_btn = QPushButton("Search (free)")
-        self.search_btn.setObjectName("primary")
         self.search_btn.setToolTip(
             "Free Data API search for candidate before/after PlanetScope scenes. No "
             "orders placed, no quota used.")
         self.search_btn.clicked.connect(self._search)
         self.map_preview_btn = QPushButton("Preview on map")
-        self.map_preview_btn.setObjectName("primary")
         self.map_preview_btn.setToolTip(
             "Stream the TICKED scene(s) onto the canvas at full resolution via "
             "Planet's tile service — no order, no download. Tick the scenes you "
             "want in the table, or double-click a row to preview just that scene. "
             "With nothing ticked, the nearest before & after scenes are used. "
+            "Each preview is clipped to the search area. "
             "Toggle the layers to compare.")
         self.map_preview_btn.setEnabled(False)
         self.map_preview_btn.clicked.connect(self._preview_on_map)
@@ -558,7 +543,6 @@ class PlanetTab(QWidget):
         self.detail_btn.setEnabled(False)
         self.detail_btn.clicked.connect(self._render_detail)
         self.recall_btn = QPushButton("Recall order (free)")
-        self.recall_btn.setObjectName("primary")
         self.recall_btn.setToolTip(
             "Load PlanetScope imagery you have ALREADY ORDERED for this event back onto "
             "the map — no new order, no quota. Every 'Render detail' order is kept in a "
@@ -588,19 +572,21 @@ class PlanetTab(QWidget):
         self.resume_btn.clicked.connect(self._resume_detail)
         self.zoom_btn = QPushButton("Zoom to scene")
         self.zoom_btn.setToolTip(
-            "Frame the previewed scene(s) on the canvas. Use this instead of QGIS's "
-            "own 'Zoom to Layer', which zooms out to the whole world for XYZ tile "
-            "layers like these previews.")
+            "Frame the previewed scene(s) on the canvas: the part of each scene "
+            "inside the search area, which is all a preview draws.")
         self.zoom_btn.setEnabled(False)
         self.zoom_btn.clicked.connect(self._zoom_to_preview)
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self._cancel)
+        # The main row is the same four as the other tabs. The order-recovery
+        # and view buttons live in the Search window drop-down (Ethan, 2026-11-11).
         for b in (self.search_btn, self.map_preview_btn, self.detail_btn,
-                  self.recall_btn, self.retone_btn, self.resume_btn, self.zoom_btn,
                   self.cancel_btn):
             btn_row.addWidget(b)
-        root.addWidget(btn_row)
+        more_row = FlowRow()
+        for b in (self.recall_btn, self.retone_btn, self.resume_btn, self.zoom_btn):
+            more_row.addWidget(b)
 
         # --- cached orders (already paid for) ---
         # A picker rather than only "newest": an event often has several orders (a
@@ -623,10 +609,12 @@ class PlanetTab(QWidget):
         # growing past the bottom of the screen. Needs 'combobox-popup: 0' in the
         # theme, or Qt ignores this and renders one unscrollable list.
         self.recall_combo.setMaxVisibleItems(12)
+        self.recall_combo.setStyleSheet("QComboBox { combobox-popup: 0; }")
         self.recall_combo.setEnabled(False)
         self.recall_btn.setEnabled(False)
         recall_row.addWidget(self.recall_combo, 1)
-        root.addLayout(recall_row)
+        window_form.addRow(more_row)
+        window_form.addRow(self._wrap(recall_row))
 
         self.footprint_check = QCheckBox("Show scene footprints on map")
         self.footprint_check.setToolTip(
@@ -639,21 +627,23 @@ class PlanetTab(QWidget):
             "the frames follow the satellite's track and sit on no tiling grid, so a "
             "scene can overlap the box and still miss the epicentre.")
         self.footprint_check.toggled.connect(self._on_footprint_toggle)
-        root.addWidget(self.footprint_check)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.hide()
-        root.addWidget(self.progress)
 
-        # --- outputs: candidate table / gallery / thumbnail / log ---
-        split = QSplitter(Qt.Orientation.Vertical)
+        # --- results: candidate table / gallery / browse image ---
+        # A plain stack in one results-tinted frame, not a splitter: a splitter
+        # keeps a pane's height when the box in it is closed (see dock.py).
+        results_frame = tinted("results")
+        split = results_frame.layout()
 
         tablebox = QWidget()
         tl = QVBoxLayout(tablebox)
         tl.setContentsMargins(0, 0, 0, 0)
-        tl.addWidget(self._section(
-            "Candidate scenes  (★ = nearest each side; tick the scenes to preview on the map)"))
+        tl.addWidget(bound_height(self._section(
+            "Candidate scenes  (★ = nearest each side; tick the scenes to preview on the map)")))
+        tl.addWidget(self.footprint_check)      # right under the heading
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(
             ["Side", "Date (UTC)", "Gap (d)", "Cloud", "Coverage", "Scene ID"])
@@ -667,14 +657,20 @@ class PlanetTab(QWidget):
         self.table.itemSelectionChanged.connect(self._preview_selected)
         self.table.itemDoubleClicked.connect(self._preview_row_on_map)
         tl.addWidget(self.table)
-        split.addWidget(tablebox)
+        split.addWidget(tablebox, 1)
+        # As tall as the rows the search found (table_fit), not the whole tab.
+        fit_rows(self.table, 160, containers=(tablebox, results_frame))
 
-        gallerybox = QWidget()
+        # Gallery and browse image: closed by default (Ethan, 2026-11-11) — the
+        # Cloud and Coverage columns are the primary signal.
+        gallerybox = QgsCollapsibleGroupBox(
+            "Quicklook gallery (click a thumbnail to select its scene)")
+        gallerybox.setSaveCollapsedState(False)
+        gallerybox.setCollapsed(True)
         gl = QVBoxLayout(gallerybox)
-        gl.setContentsMargins(0, 0, 0, 0)
-        gl.addWidget(self._section("Quicklook gallery  (click a thumbnail to select its scene)"))
         self.gallery_scroll = QScrollArea()
         self.gallery_scroll.setWidgetResizable(True)
+        self.gallery_scroll.setMinimumHeight(280)    # when open; closed = title bar
         self.gallery_inner = QWidget()
         self.gallery_layout = QVBoxLayout(self.gallery_inner)
         self.gallery_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -682,32 +678,43 @@ class PlanetTab(QWidget):
         gl.addWidget(self.gallery_scroll, 1)
         split.addWidget(gallerybox)
 
-        previewbox = QWidget()
+        previewbox = QgsCollapsibleGroupBox("Scene preview (browse image)")
+        previewbox.setSaveCollapsedState(False)
+        previewbox.setCollapsed(True)
         pl = QVBoxLayout(previewbox)
-        pl.setContentsMargins(0, 0, 0, 0)
-        pl.addWidget(self._section("Scene preview  (browse image)"))
         self.preview = QLabel("Search, then select a scene to preview its browse image.")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview.setWordWrap(True)
         self.preview.setStyleSheet("QLabel { background: palette(base); }")
+        # A fixed viewing height when open; Ignored because the pixmap is scaled
+        # TO the label, so its size must not feed back into the layout.
+        self.preview.setMinimumHeight(260)
+        self.preview.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                   QSizePolicy.Policy.Ignored)
         pl.addWidget(self.preview, 1)
         split.addWidget(previewbox)
 
-        logbox = QWidget()
+        log_frame, logbox = step_box("advanced", "Log")
         lo = QVBoxLayout(logbox)
-        lo.setContentsMargins(0, 0, 0, 0)
-        lo.addWidget(self._section("Log"))
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(1000)
+        self.log.setMinimumHeight(80)
         lo.addWidget(self.log)
-        split.addWidget(logbox)
 
-        split.setStretchFactor(0, 3)
-        split.setStretchFactor(1, 3)
-        split.setStretchFactor(2, 2)
-        split.setStretchFactor(3, 2)
-        root.addWidget(split, 1)
+        # --- assemble, in work order ---
+        g = self._group_frames
+        root.addWidget(login_frame)
+        root.addWidget(g["Event location and time"])
+        root.addWidget(g["Search window"])
+        root.addWidget(btn_row)
+        root.addWidget(self.progress)
+        root.addWidget(g["Scene filters"])
+        root.addWidget(g["SR detail rendering"])
+        root.addWidget(results_frame, 1)
+        root.addWidget(g["Advanced"])
+        root.addWidget(log_frame)
+        root.addStretch()     # the height a short table gives up (table_fit)
 
         # Wire the auto-resume combo now that the Resume button it toggles exists.
         self.autoresume_combo.currentIndexChanged.connect(self._on_autoresume_changed)
@@ -725,8 +732,9 @@ class PlanetTab(QWidget):
         w.setLayout(layout)
         return w
 
-    def _options_group(self, root, title, collapsed=True):
-        """Add a collapsible options group ("drop-down") to `root`; return its form.
+    def _options_group(self, title, collapsed=True, step="options"):
+        """Make a collapsible, step-tinted options group; return its form. Its
+        frame is kept in self._group_frames[title] for _build_ui to place.
 
         The options on this tab split into four kinds that are set on completely
         different schedules — the search window changes per event, the scene filters
@@ -739,10 +747,8 @@ class PlanetTab(QWidget):
         setSaveCollapsedState(False) plus an explicit default matches
         _build_login_box and dock.py's boxes: the panel opens the same shape every
         time rather than inheriting a state set weeks ago on a different event."""
-        box = QgsCollapsibleGroupBox(title)
-        box.setSaveCollapsedState(False)
-        box.setCollapsed(collapsed)
-        root.addWidget(box)
+        frame, box = step_box(step, title, collapsed=collapsed)
+        self._group_frames[title] = frame
         form = QFormLayout(box)
         form.setContentsMargins(6, 4, 6, 4)
         return form
@@ -752,10 +758,8 @@ class PlanetTab(QWidget):
         self.post_lbl.setText(f"{self.post_slider.value()} d")
 
     def _section(self, text):
-        """A section heading styled in Planet teal (see THEME_QSS QLabel#section)."""
-        lbl = QLabel(text)
-        lbl.setObjectName("section")
-        return lbl
+        """A section heading (plain, like the other tabs' since 2026-11-11)."""
+        return QLabel(text)
 
     # ---------- Planet account login (drop-down) ----------
     def _build_login_box(self):
@@ -781,7 +785,7 @@ class PlanetTab(QWidget):
         info.setOpenExternalLinks(True)
         info.setWordWrap(True)
         info.setStyleSheet("QLabel { color: palette(mid); }")
-        form.addRow(info)
+        form.addRow(self.dock.help_toggle.adopt(info))     # behind "? Help"
 
         self.user_edit = QLineEdit(
             self.settings.value("landslide/planet_user", "", type=str))
@@ -801,7 +805,6 @@ class PlanetTab(QWidget):
 
         btns = QHBoxLayout()
         self.login_btn = QPushButton("Log in")
-        self.login_btn.setObjectName("primary")
         self.login_btn.clicked.connect(self._planet_login)
         self.logout_btn = QPushButton("Log out")
         self.logout_btn.clicked.connect(self._planet_logout)
@@ -1185,9 +1188,12 @@ class PlanetTab(QWidget):
                 + (f" Recall still works offline: {cached} paid order(s) here."
                    if cached else ""))
             return
+        locked = len(self._locked_ids())
         self.iface.messageBar().pushInfo(
             "PlanetScope", f"Found {npre} pre / {npost} post candidate scene(s) "
                            f"(no orders placed)."
+            + (f" {locked} of them preview only: your account can't download them yet."
+               if locked else "")
             + (f" {cached} order(s) here are already paid for — use Recall."
                if cached else ""))
 
@@ -1212,24 +1218,6 @@ class PlanetTab(QWidget):
         if auto:
             return sorted(cands, key=lambda c: (round(gap(c)), cloud(c)))
         return sorted(cands, key=lambda c: gap(c) + cw * cloud(c))
-
-    def _cloud_color(self, pct):
-        """Text colour for the 'Cloud' cell, by cloud over the AOI %.
-
-        green ≤ CLOUD_GREEN_MAX, amber ≤ CLOUD_AMBER_MAX, red above; grey when pct
-        is None. Matches the Sentinel/Landsat tab exactly (same thresholds and
-        colours, imported from dock.py) — replicated here rather than shared because
-        dock's version is a method bound to its own widget. For PlanetScope the number
-        is grey on every preview row: the AOI cloud number needs a UDM2 order and so
-        isn't measured in the free dry-run (see planet_imagery.search_event), so the
-        cell shows the whole-scene value with a ~ and must not read as clear/cloudy."""
-        if pct is None:
-            return CLOUD_UNKNOWN
-        if pct <= CLOUD_GREEN_MAX:
-            return CLOUD_CLEAR
-        if pct <= CLOUD_AMBER_MAX:
-            return CLOUD_SOME
-        return CLOUD_HEAVY
 
     # ---------- AOI coverage for the "Coverage" column ----------
     # Mirrors dock.py's Sentinel/Landsat coverage helpers, but measured against
@@ -1328,7 +1316,11 @@ class PlanetTab(QWidget):
             cover_frac = self._aoi_coverage(c)
             cover = f"{cover_frac*100:.0f}"
             marker = "★ " if is_top else "  "
-            cells = [marker + side, date, gap, cloud, cover, cid or ""]
+            # Listed but not orderable on this account (yet): say so on the row, since
+            # Render detail will skip it (see _detail_picks_by_side).
+            locked = c.get("downloadable") is False
+            cells = [marker + side + (" · preview only" if locked else ""),
+                     date, gap, cloud, cover, cid or ""]
             bg = (PRE_BG if side == "pre" else POST_BG)
             if is_top:
                 bg = bg.darker(112)
@@ -1342,10 +1334,13 @@ class PlanetTab(QWidget):
                     item.setFont(f)
                 self.table.setItem(r, col, item)
             # colour the Cloud number itself + tooltip (col 3): green/amber/red by
-            # AOI cloud, grey when only the whole-scene value is known — which, for
-            # the free PlanetScope preview, is always (UDM2 is order-gated).
+            # the value the cell prints — AOI cloud when known, else the whole-scene
+            # cloud_cover behind the "~" (always, in the free PlanetScope preview:
+            # UDM2 is order-gated). Planet's cloud_cover is the UDM2 cloud percent
+            # and doesn't count snow as cloud, so it is worth colouring.
             cloud_item = self.table.item(r, 3)
-            cloud_item.setForeground(QBrush(self._cloud_color(aoi_cloud)))
+            shown_cloud = aoi_cloud if aoi_cloud is not None else scene_cloud
+            cloud_item.setForeground(QBrush(cloud_color(shown_cloud)))
             if aoi_cloud is not None:
                 tip = (f"Cloud, shadow & haze over your AOI: {aoi_cloud:.0f}%.\n"
                        f"Green ≤{CLOUD_GREEN_MAX:.0f}% · amber ≤{CLOUD_AMBER_MAX:.0f}% "
@@ -1353,20 +1348,30 @@ class PlanetTab(QWidget):
                 if scene_cloud is not None:
                     tip += f"\nWhole scene (cloud_cover): {scene_cloud:.0f}%."
             else:
-                tip = ("Whole-scene cloud cover (Planet cloud_cover), shown with a ~ "
-                       "and a grey number. Cloud over just your AOI comes from the UDM2 "
-                       "mask, which Planet delivers only with a paid order — so it "
-                       "isn't measured in this free preview.\n")
+                tip = ("Whole-scene cloud cover (Planet cloud_cover), shown with a ~. "
+                       "Cloud over just your AOI comes from the UDM2 mask, which Planet "
+                       "delivers only with a paid order — so it isn't measured in this "
+                       "free preview.\n"
+                       f"Green ≤{CLOUD_GREEN_MAX:.0f}% · amber ≤{CLOUD_AMBER_MAX:.0f}% "
+                       "· red above.\n")
                 tip += (f"Whole scene (cloud_cover): {scene_cloud:.0f}%."
                         if scene_cloud is not None else "No cloud metric reported.")
             cloud_item.setToolTip(tip)
-            # "Coverage" tooltip (col 4): AOI-box fill %, with a flag when the strip
-            # clips the box but leaves the epicentre itself in a nodata gap.
+            # "Coverage" (col 4): AOI-box fill %, green/amber/red, with a flag when
+            # the strip clips the box but leaves the epicentre itself in a nodata
+            # gap. That case stays grey, as the Sentinel tab greys the whole row:
+            # a high fill % is no use when the point itself has no pixels.
             covers_pt = self._covers_event(c)
-            self.table.item(r, 4).setToolTip(
+            cover_item = self.table.item(r, 4)
+            cover_item.setForeground(QBrush(
+                coverage_color(cover_frac * 100) if covers_pt else MUTED_FG))
+            cover_item.setToolTip(
                 f"Footprint covers {cover}% of your AOI box — how much of the search "
-                f"area has pixels, NOT how cloudy it is (that's the Cloud column)."
-                + ("" if covers_pt else "\n⚠ Does NOT cover the event point itself."))
+                f"area has pixels, NOT how cloudy it is (that's the Cloud column).\n"
+                f"Green ≥{COVER_GREEN_MIN:.0f}% · amber ≥{COVER_AMBER_MIN:.0f}% "
+                f"· red below."
+                + ("" if covers_pt else "\n⚠ Does NOT cover the event point itself, "
+                   "so the number is greyed."))
             head = self.table.item(r, 0)
             head.setData(Qt.ItemDataRole.UserRole, c.get("thumb_url"))
             head.setData(Qt.ItemDataRole.UserRole + 1, cid)
@@ -1379,8 +1384,33 @@ class PlanetTab(QWidget):
                 head.setToolTip(
                     "★ Nearest clear scene on this side — ticked by default for "
                     "the before/after preview. Tick more rows to preview several.")
+            if locked:
+                tip = self._locked_tip(c)
+                for col in (0, 1, 2, 5):
+                    cell = self.table.item(r, col)
+                    cell.setToolTip(((cell.toolTip() + "\n\n") if cell.toolTip() else "")
+                                    + tip)
         self.table.resizeColumnsToContents()
         self.table.horizontalHeader().setStretchLastSection(True)
+
+    @staticmethod
+    def _locked_tip(c):
+        """Tooltip for a listed scene this Planet account can't download yet."""
+        return ("Your Planet account can't download this scene yet, so Render detail "
+                "skips it. Its browse image and Preview on map are free and don't need "
+                "download rights. On this account scenes have become downloadable about "
+                "30 days after acquisition"
+                + (f" (this one ≈ {c['orderable_after']})" if c.get("orderable_after")
+                   else "") + ".")
+
+    def _locked_ids(self):
+        """Ids of listed scenes this account can't download yet (downloadable False in
+        search.json). They are listed for the browse image and the tile preview, never
+        put in an order. None (Planet didn't say, or a search.json from before the flag)
+        counts as orderable."""
+        result = self._search_result or {}
+        return {c.get("id") for side in ("pre", "post") for c in result.get(side, [])
+                if c.get("downloadable") is False}
 
     # ---------- quicklook gallery ----------
     def _clear_gallery(self):
@@ -1427,15 +1457,17 @@ class PlanetTab(QWidget):
             cloud = "?"
         gap = "" if c.get("gap_days") is None else f"gap {c['gap_days']}d"
         cid = c.get("id")
+        locked = c.get("downloadable") is False
         tile = QToolButton()
         tile.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
         tile.setIconSize(QSize(128, 128))
         tile.setFixedWidth(150)
         tile.setAutoRaise(True)
-        tile.setText(f"{date}\ncloud {cloud} · {gap}")
+        tile.setText(f"{date}\ncloud {cloud} · {gap}" + ("\npreview only" if locked else ""))
         cloud_tip = (f"cloud over AOI {cloud}" if aoi_cloud is not None
                      else f"whole-scene cloud {cloud}")
-        tile.setToolTip(f"{cid}\n{date}  {cloud_tip}  {gap}")
+        tile.setToolTip(f"{cid}\n{date}  {cloud_tip}  {gap}"
+                        + (f"\n\n{self._locked_tip(c)}" if locked else ""))
         tile.clicked.connect(lambda _=False, x=cid: self._select_row_by_id(x))
         url = self._auth_thumb(c.get("thumb_url"))
         if url:
@@ -1558,14 +1590,20 @@ class PlanetTab(QWidget):
                 ranked = self._rank(result.get(side, []))
                 if ranked and ranked[0].get("id"):
                     picks.append((side, ranked[0]["id"]))
-        groups = {}                         # (side, date) -> [ids], in table order
+        # Scenes the account can't download yet get a layer of their own: if Planet
+        # ever refuses to stream one, it can't take an orderable neighbour down with it.
+        locked = self._locked_ids()
+        groups = {}                         # (side, date, locked) -> [ids], in table order
         for side, cid in picks:
-            groups.setdefault((side, self._date_for(side, cid)), []).append(cid)
+            groups.setdefault((side, self._date_for(side, cid), cid in locked),
+                              []).append(cid)
         out = []
-        for (side, _date), ids in groups.items():
+        for (side, _date, is_locked), ids in groups.items():
             label = self._label_for(side, ids[0])
             if len(ids) > 1:
                 label += f" ({len(ids)} scenes stitched)"
+            if is_locked:
+                label += " · preview only"
             out.append((label, ids))
         return out
 
@@ -1663,9 +1701,10 @@ class PlanetTab(QWidget):
         req.setRawHeader(b"Authorization", ("Basic " + token).encode())
         reply = QgsNetworkAccessManager.instance().post(req, body)
         self._tile_replies.append(reply)
-        reply.finished.connect(lambda r=reply, n=name: self._tile_hash_ready(r, n))
+        reply.finished.connect(
+            lambda r=reply, n=name, i=tuple(ids): self._tile_hash_ready(r, n, i))
 
-    def _tile_hash_ready(self, reply, name):
+    def _tile_hash_ready(self, reply, name, ids=()):
         if reply in self._tile_replies:
             self._tile_replies.remove(reply)
         status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
@@ -1694,7 +1733,11 @@ class PlanetTab(QWidget):
                 except (ValueError, AttributeError):
                     detail = data[:200].decode("utf-8", "replace").strip()
             hint = ""
-            if status in (401, 403):
+            if status in (401, 403) and ids and set(ids) <= self._locked_ids():
+                hint = (" — Planet won't stream this scene to your account yet: it's one "
+                        "of the scenes your plan can't download yet. Its browse image "
+                        "(select the row) still shows it")
+            elif status in (401, 403):
                 hint = (" — the key was rejected: either it's invalid or your Planet "
                         "account isn't licensed to stream these PlanetScope scenes "
                         "(being able to search a scene doesn't grant tile access)")
@@ -1707,10 +1750,10 @@ class PlanetTab(QWidget):
         if self._tile_pending <= 0:
             self.map_preview_btn.setEnabled(True)
             if self._preview_layers:
-                # Frame the actual scene footprint, not the AOI: a PlanetScope scene
-                # (~32 x 20 km, framed along-track on no tiling grid) can overlap the
-                # AOI at one corner and sit well off the epicentre, so zooming to the
-                # AOI can leave the imagery off-screen (blank canvas).
+                # Frame the imagery actually drawn: the scene footprint cut to the
+                # search box the tiles are clipped to. A PlanetScope scene (~32 x 20
+                # km, framed along-track on no tiling grid) can overlap the AOI at one
+                # corner only, and this frames just that corner.
                 self.zoom_btn.setEnabled(True)
                 if self._preview_extent is not None:
                     self._zoom_to_rect(self._preview_extent)
@@ -1724,9 +1767,16 @@ class PlanetTab(QWidget):
         Grouped by side because the SR render composites per side (one before layer,
         one after layer), unlike the tile preview which streams each scene alone.
         With nothing ticked, fall back to the ★ nearest scene each side — same
-        default as the free tile preview."""
+        default as the free tile preview — or, when the ★ is preview-only, to the
+        nearest scene that can be ordered.
+
+        Scenes the account can't download yet are left out (Planet would refuse the
+        whole order over one of them) and returned as the second value, so the
+        caller can say so. Returns (picks, skipped)."""
         result = self._search_result or {}
+        locked = self._locked_ids()
         picks = {"pre": [], "post": []}
+        skipped = []
         for r in range(self.table.rowCount()):
             head = self.table.item(r, 0)
             if head is None or head.checkState() != Qt.CheckState.Checked:
@@ -1734,13 +1784,17 @@ class PlanetTab(QWidget):
             side = head.data(Qt.ItemDataRole.UserRole + 2)
             cid = head.data(Qt.ItemDataRole.UserRole + 1)
             if cid and side in picks:
-                picks[side].append(cid)
-        if not picks["pre"] and not picks["post"]:
+                if cid in locked:
+                    skipped.append(cid)
+                else:
+                    picks[side].append(cid)
+        if not picks["pre"] and not picks["post"] and not skipped:
             for side in ("pre", "post"):
-                ranked = self._rank(result.get(side, []))
-                if ranked and ranked[0].get("id"):
+                ranked = [c for c in self._rank(result.get(side, []))
+                          if c.get("id") and c.get("id") not in locked]
+                if ranked:
                     picks[side].append(ranked[0]["id"])
-        return picks
+        return picks, skipped
 
     def _render_detail(self):
         """Order the ticked (or ★) scene(s), clip to the AOI, and load the Highlight
@@ -1750,9 +1804,22 @@ class PlanetTab(QWidget):
         out to run_single.py --planet-render, which places a Planet order (uses quota)
         and renders the cube-root tone curve from the raw SR bands so bright terrain
         keeps its texture instead of clipping to white."""
-        picks = self._detail_picks_by_side()
+        picks, skipped = self._detail_picks_by_side()
+        if skipped:
+            self._append_log(
+                f"Render detail: skipping {len(skipped)} preview-only scene(s) your "
+                f"Planet account can't download yet: {', '.join(skipped)}")
         if not picks["pre"] and not picks["post"]:
-            self._warn("Run Search first, then tick the scene(s) to render.")
+            if skipped:
+                self._warn("None of the ticked scenes can be ordered yet: your Planet "
+                           "account can't download them (marked 'preview only'). "
+                           "Preview on map still shows them.")
+            elif self._locked_ids():
+                self._warn("No listed scene can be ordered yet: your Planet account "
+                           "can't download any of them (marked 'preview only'). "
+                           "Preview on map still shows them.")
+            else:
+                self._warn("Run Search first, then tick the scene(s) to render.")
             return
         aoi = self._aoi()
         if aoi is None:
@@ -1951,7 +2018,8 @@ class PlanetTab(QWidget):
             self._zoom_to_aoi()
             shown = {"knee": "Highlight rolloff",
                      "natural": "Highlight Optimized Natural Color",
-                     "linear": "None (plain linear stretch)"}.get(
+                     "linear": "None (plain linear stretch)",
+                     "hdr": "HDR (highlights only)"}.get(
                          tone, "Highlight Optimized Natural Color")
             other = "Natural Color" if tone == "knee" else "Highlight rolloff"
             self.iface.messageBar().pushInfo(
@@ -2026,13 +2094,16 @@ class PlanetTab(QWidget):
         order shows up straight away. `entries` comes from render.json's 'available'
         block when a run just produced one; otherwise the ledger is read directly.
 
-        Only orders whose delivered footprint COVERS the epicentre are listed (the
+        Orders whose delivered footprint COVERS the epicentre are listed first (the
         strict pc.entries(require_point=True) filter), so the picker answers "which
         paid-for orders actually image THIS event?" instead of the whole cumulative
-        ledger. When no AOI is known yet (no lat/lon in the form, no prior search) there
-        is nothing to filter on, so the entire ledger is shown. Trade-off, chosen
-        deliberately: an order for a different location no longer appears here — set the
-        form to that location to bring its orders back into range."""
+        ledger. After them come orders that only overlap the search box, marked "misses
+        epicentre": a strip that clipped one edge of the AOI is still this event's paid
+        imagery, and Recall's own "newest per side" already loads such an order — hiding
+        it here also disabled the Recall button whenever it was the only one. When no
+        AOI is known yet (no lat/lon in the form, no prior search) there is nothing to
+        filter on, so the entire ledger is shown. An order for a different location
+        doesn't appear — set the form to that location to bring its orders into range."""
         combo = getattr(self, "recall_combo", None)
         if combo is None:
             return
@@ -2057,9 +2128,16 @@ class PlanetTab(QWidget):
                 legacy = ([os.path.join(project, "out"), os.path.join(project, "Output")]
                           if project else [])
                 pc.adopt([base_out] + legacy, log=lambda *_: None)
-                near = (pc.entries(lat=aoi[0], lon=aoi[1], radius_km=aoi[2],
-                                   require_point=True)
-                        if aoi else pc.entries())
+                if aoi:
+                    near = pc.entries(lat=aoi[0], lon=aoi[1], radius_km=aoi[2],
+                                      require_point=True)
+                    seen = {e.get("order_id") for e in near}
+                    for e in pc.entries(lat=aoi[0], lon=aoi[1], radius_km=aoi[2]):
+                        if e.get("order_id") not in seen:
+                            near.append(dict(e, label=(e.get("label") or e.get(
+                                "order_id") or "") + " · misses epicentre"))
+                else:
+                    near = pc.entries()
             except Exception as e:
                 self._append_log(f"could not list cached Planet orders: {e}")
                 return
@@ -2366,11 +2444,8 @@ class PlanetTab(QWidget):
         # (raw url -> tiles draw, encoded url -> blank). A random tiles{0-3} shard
         # spreads the tile requests the way Planet Explorer does.
         #
-        # NB: we deliberately do NOT setExtent() this layer to the scene footprint.
-        # An XYZ layer's provider reports a whole-world tile pyramid, so clamping only
-        # layer.extent() desyncs it from that grid and the tiles stop rendering. That
-        # is why QGIS's own 'Zoom to Layer' zooms to the whole Earth for these layers
-        # — use the tab's "Zoom to scene" button to frame the scene instead.
+        # Clipped to the search box (_clip_preview), the way the Maxar tab clips its
+        # streams: QGIS then fetches and draws tiles only inside the AOI.
         #
         # And NO api_key in the url. QGIS saves every layer source into the project,
         # so a key here sat in plain text in 22 of the 61 projects on the shared drive.
@@ -2385,12 +2460,89 @@ class PlanetTab(QWidget):
         if not lyr.isValid():
             self._append_log(f"    could not build the tile layer for {name}")
             return
+        self._clip_preview(lyr)
         lg.add_to_group(lyr, self._preview_group)
         self._preview_layers.append(lyr)
         self._append_log(f"    added: {name}")
 
+    # ---------- tile previews clipped to the search box ----------
+    # An XYZ layer's extent is the whole world, so a preview streamed every Planet
+    # tile in view: the whole ~32 x 20 km scene, and more whenever the view went past
+    # it. Setting the layer's extent to the search box makes QGIS request and draw
+    # tiles only inside it (measured for the Maxar streams, and for this uri in
+    # tests/test_planet_preview_clip.py). The box must be in the layer's own CRS
+    # (EPSG:3857), not lon/lat. QGIS keeps the extent in memory only: a reopened
+    # project starts at the whole world again, and so does QGIS 4's reload() (F5,
+    # View > Refresh), with no signal. So the box is stored on the layer and put back
+    # on project read and at the start of every canvas render (_reclip_previews).
+    def _clip_preview(self, lyr):
+        """Clip a tile preview to this tab's search box and store the box on it.
+        No search AOI -> left unclipped (the whole world, as before)."""
+        bbox = self._aoi_bbox()
+        if bbox is None:
+            return None
+        try:
+            rect = QgsCoordinateTransform(
+                QgsCoordinateReferenceSystem("EPSG:4326"), lyr.crs(),
+                QgsProject.instance()).transformBoundingBox(QgsRectangle(*bbox))
+        except Exception:
+            return None
+        if rect.isEmpty():
+            return None
+        lyr.setCustomProperty(CLIP_PROP, ",".join(repr(v) for v in (
+            rect.xMinimum(), rect.yMinimum(), rect.xMaximum(), rect.yMaximum())))
+        lyr.setExtent(rect)
+        return rect
+
+    @staticmethod
+    def _stored_clip(lyr):
+        """The box _clip_preview stored on ``lyr`` (layer CRS), or None."""
+        try:
+            x0, y0, x1, y1 = (float(v) for v in
+                              str(lyr.customProperty(CLIP_PROP, "")).split(","))
+        except (ValueError, RuntimeError):
+            return None
+        rect = QgsRectangle(x0, y0, x1, y1)
+        return None if rect.isEmpty() else rect
+
+    @classmethod
+    def _reapply_clip(cls, lyr):
+        """Put the stored box back on a preview that lost it. True when it had to."""
+        rect = cls._stored_clip(lyr)
+        if rect is None:
+            return False
+        try:
+            cur = lyr.extent()
+            if all(abs(a - b) < 0.01 for a, b in (
+                    (cur.xMinimum(), rect.xMinimum()), (cur.yMinimum(), rect.yMinimum()),
+                    (cur.xMaximum(), rect.xMaximum()), (cur.yMaximum(), rect.yMaximum()))):
+                return False
+            lyr.setExtent(rect)
+        except (RuntimeError, AttributeError):          # a deleted layer
+            return False
+        return True
+
+    def _reclip_previews(self, *_):
+        """Re-clip every clipped tile preview in the project, this session's or a
+        reopened project's, and redraw the ones that had lost their box. On
+        renderStarting the render that just started is replaced, so its whole-world
+        tile requests are cancelled."""
+        try:
+            layers = list(QgsProject.instance().mapLayers().values())
+        except RuntimeError:
+            return
+        for lyr in layers:
+            try:
+                if lyr.customProperty(CLIP_PROP, None) is None:
+                    continue
+                if self._reapply_clip(lyr):
+                    lyr.triggerRepaint()
+            except RuntimeError:
+                continue
+
     def _grow_preview_extent(self, bounds):
-        """Union a scene's [w, s, e, n] footprint into the preview zoom extent."""
+        """Union a scene's [w, s, e, n] footprint, cut to the search box the tiles
+        are clipped to, into the preview zoom extent."""
         if not bounds or len(bounds) != 4:
             return
         try:
@@ -2398,6 +2550,11 @@ class PlanetTab(QWidget):
                                 float(bounds[2]), float(bounds[3]))
         except (TypeError, ValueError):
             return
+        bbox = self._aoi_bbox()
+        if bbox is not None:
+            cut = rect.intersect(QgsRectangle(*bbox))
+            if not cut.isEmpty():
+                rect = cut
         if self._preview_extent is None:
             self._preview_extent = rect
         else:
@@ -2606,6 +2763,12 @@ class PlanetTab(QWidget):
     def teardown(self):
         if getattr(self, "_resume_timer", None) is not None:
             self._resume_timer.stop()
+        for signal, slot in getattr(self, "_clip_signals", []):
+            try:
+                signal.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass
+        self._clip_signals = []
         for attr in ("_preview_reply", "_login_reply"):
             reply = getattr(self, attr, None)
             if reply is not None:

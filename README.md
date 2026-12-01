@@ -5,7 +5,6 @@ detected. Enter the detection (origin time and epicentre) once, then:
 
 - search and compare **pre- and post-event imagery**: Sentinel-2, Landsat,
   PlanetScope, Maxar VHR (GEGD Pro) and Sentinel-1 / NISAR radar;
-- **fuse** optical and radar change into one landslide score;
 - read the scar against the terrain in a **3D viewer** (ArcticDEM or your DEM);
 - turn the outline you digitize into a **volume** (Larsen et al. 2010 area–volume
   scaling).
@@ -23,7 +22,7 @@ detected. Enter the detection (origin time and epicentre) once, then:
      (including PyTorch for the snow-robust cloud mask).
    - All of it goes into your user data folder; nothing is installed into QGIS.
    - **Remove** deletes it all again.
-   - Volume, Fusion and Maxar VHR work without it.
+   - Volume and Maxar VHR work without it.
 3. Click **Try an example** in the Detection box, then open the
    **Sentinel-2 / Landsat** tab and press **Search**.
 
@@ -32,7 +31,7 @@ detected. Enter the detection (origin time and epicentre) once, then:
 | Source | Account needed |
 |---|---|
 | Sentinel-2, Landsat, Sentinel-1, ArcticDEM | none |
-| NISAR radar, RGI glacier outlines | free [NASA Earthdata login](https://urs.earthdata.nasa.gov/), entered in the Sentinel-2 / Landsat tab |
+| NISAR radar | free [NASA Earthdata login](https://urs.earthdata.nasa.gov/), entered in the Sentinel-2 / Landsat tab |
 | PlanetScope | a Planet account (paid), entered in the PlanetScope tab |
 | Maxar VHR | a GEGD Pro API key (US government users), entered in the Maxar VHR tab |
 
@@ -230,9 +229,11 @@ work is done:
 
 1. **Outlines.** Press **New** beside *Total area*, draw the whole affected area
    (click each vertex, right-click to finish, toggle editing off to save), then
-   **New** beside *Source (best)* for the scar. Each New writes a GeoPackage beside
-   the project's `.qgz`, named for its role (`<slide>_total_area.gpkg`, …), assigns
-   it and arms QGIS's Add Polygon tool; **Draw** adds another polygon to the
+   **New** beside *Source (best)* for the scar. Each New writes a GeoPackage into
+   `gpkg_files/` beside the project's `.qgz`, named for its role
+   (`gpkg_files/<slide>_total_area.gpkg`, …; one file per outline, its style
+   stored inside it), assigns it and arms QGIS's Add Polygon
+   tool; **Draw** adds another polygon to the
    assigned layer. Then the same for *Source (low)* and *Source (high)*, a
    conservative and a generous reading of the scar. Total is a red outline, source
    blue (low dashed, high dotted). The line under the pickers shows
@@ -268,8 +269,9 @@ work is done:
    is probably too high on ice, and tens of metres means the outline or the
    material is wrong. Warnings about this measurement show here.
 5. **Centerline & elevation drop.** **Draw centerline** derives the medial-axis
-   spine of the total outline into `Landslide centerlines`, left in edit mode to
-   trim and **Re-measure**; with a DEM assigned it also reads the crown-to-toe fall
+   spine of the total outline into `Landslide centerlines`, saved straight away as
+   `gpkg_files/landslide_centerlines.gpkg` (one file for every slide's line) and
+   left in edit mode to trim and **Re-measure** (save the layer to keep a trim); with a DEM assigned it also reads the crown-to-toe fall
    height and travel angle. Reference only.
 6. **Write to layer** stamps everything — `vsrc_m3` / `vsrc_lo_m3` / `vsrc_hi_m3`
    (best, with its range), `vlowsrc_m3` / `vhisrc_m3` (source low / high),

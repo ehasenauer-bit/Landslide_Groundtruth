@@ -109,13 +109,16 @@ def _write_render_json(a, event_id, r):
         out["stretch"] = dict(tone)
         render = rp._linear
     elif a.planet_tone == "hdr":
-        # HDR: ONE global curve — the rolloff shoulder plus a log shadow lift (rp.HDR_LIFT)
-        # — fitted to the scene's own bright tail. Honours knee + contrast; --planet-white
-        # is honoured as the anchor when given, otherwise it is fitted ONCE from both sides
-        # (rp.hdr_white) so the before/after pair stays comparable under the swipe tool.
-        # --planet-black doesn't apply: the curve's whole point is not to clip the dark end.
+        # HDR, highlights only: the plain 0..rp.WHITE linear stretch below the knee (so
+        # terrain and shadow read as they do in Planet's own preview), and above it a
+        # shoulder fitted to arrive at white at the scene's own bright tail — see
+        # rp._highlight_hdr(highlights_only=True). Honours knee + contrast; --planet-white
+        # is honoured as that bright-tail anchor when given, otherwise it is fitted ONCE
+        # from both sides (rp.hdr_white) so the before/after pair stays comparable under
+        # the swipe tool. --planet-black doesn't apply.
         tone = dict(contrast=a.planet_contrast if a.planet_contrast is not None else rp.CONTRAST,
-                    knee=a.planet_knee if a.planet_knee is not None else rp.KNEE)
+                    knee=a.planet_knee if a.planet_knee is not None else rp.KNEE,
+                    highlights_only=True)
         if a.planet_white is not None:
             tone["white"] = a.planet_white
             out["notes"].append(f"hdr: white {a.planet_white:.3f} from --planet-white")
@@ -124,7 +127,8 @@ def _write_render_json(a, event_id, r):
             white_used, note = rp.hdr_white(comps)
             tone["white"] = white_used
             out["notes"].append(note)
-        out["stretch"] = {k: v for k, v in tone.items() if k != "contrast"}
+        out["stretch"] = {"knee": tone["knee"], "white": tone["white"],
+                          "linear_white": min(rp.WHITE, tone["white"])}
         render = rp._highlight_hdr
     else:
         tone = dict(contrast=a.planet_contrast if a.planet_contrast is not None
@@ -268,7 +272,8 @@ def _search_one_source(s, lat, lon, radius_km, when: dt.datetime, args):
                                 post_days=args.post_days,
                                 auto_window=args.auto_window, sensor=s,
                                 cloud_weight=args.cloud_weight,
-                                max_cloud_pct=args.max_cloud)
+                                max_cloud_pct=args.max_cloud,
+                                show_cloudy=getattr(args, "show_cloudy", False))
     except Exception as e:
         return None, f"{s}: {type(e).__name__}: {e}"
     note = None
@@ -295,14 +300,18 @@ def _search_candidates(lat, lon, radius_km, when: dt.datetime, args) -> dict:
                "s2": ["s2"], "landsat": ["landsat"], "s1": ["s1"],
                "sar": ["s1", "nisar"], "nisar": ["nisar"],
                "dem": ["dem"]}[args.prefer]
+    skipped = []
     if "s2" in sensors and when < dt.datetime(2016, 1, 1):
         sensors = [s for s in sensors if s != "s2"]
         if "landsat" not in sensors:
             sensors.append("landsat")
+        # said, not silent: a Sentinel-2 search that comes back as Landsat alone
+        # otherwise reads as "no Sentinel-2 here" (2026-11-20 audit)
+        skipped.append("Sentinel-2 not searched: the event is before 2016, so Landsat "
+                       "was searched instead")
     # NISAR only where the window can reach its archive (science from 2025-10-17).
     # The date is the permissive floor only — whether data exists is the granule
     # search's job, see nisar_imagery.applicable — so this drops nothing real.
-    skipped = []
     if "nisar" in sensors:
         import nisar_imagery as ni
         if not ni.applicable(when, args.pre_days, args.post_days):
@@ -310,7 +319,7 @@ def _search_candidates(lat, lon, radius_km, when: dt.datetime, args) -> dict:
             skipped.append(f"NISAR not searched: this window ends before its first "
                            f"science acquisition ({ni.FIRST_SCIENCE:%Y-%m-%d})")
     if not sensors:
-        return dict(pre=[], post=[], notes=skipped, failed=[])
+        return dict(pre=[], post=[], notes=skipped, failed=[], withheld=[])
 
     # The per-source searches are independent network-bound calls, so fan them out
     # across threads: the preview then returns in ~the slowest single source
@@ -326,11 +335,15 @@ def _search_candidates(lat, lon, radius_km, when: dt.datetime, args) -> dict:
     # Sources whose search raised, so a caller can tell "searched, nothing matched" from
     # "never searched" — the tab used to report a failed Planet search as 0 scenes found.
     failed = [note for r, note in results if r is None and note]
+    # Per source and side, what the window held that the list leaves out (Sentinel-2 /
+    # Landsat; see imagery.search_event) — the plugin's message bar sums these.
+    withheld = []
     for r, note in results:
         if r is not None:
             pre += r["pre"]
             post += r["post"]
             notes += r.get("notes", [])   # source-specific hints (e.g. DEM strips)
+            withheld += r.get("withheld", [])
             # OmniCloudMask fell back to the SCL/QA lower bound for this source —
             # surface WHY (bad venv, read error) instead of silently showing the
             # under-counting number.
@@ -340,7 +353,7 @@ def _search_candidates(lat, lon, radius_km, when: dt.datetime, args) -> dict:
             notes.append(note)
     pre.sort(key=lambda c: c.get("gap_days") if c.get("gap_days") is not None else 1e9)
     post.sort(key=lambda c: c.get("gap_days") if c.get("gap_days") is not None else 1e9)
-    return dict(pre=pre, post=post, notes=notes, failed=failed)
+    return dict(pre=pre, post=post, notes=notes, failed=failed, withheld=withheld)
 
 
 def _print_search_table(res: dict):
@@ -405,17 +418,27 @@ def main():
                          "stay closer to the event date; higher = prefer clearer scenes. "
                          "Ignored with --auto-window. (default 0.5)")
     ap.add_argument("--max-cloud", type=float, default=None,
-                    help="max whole-scene cloud cover %% to consider. 100 (or omitted, for "
-                         "--search-only) = NO CAP: every acquisition in the window is listed, "
-                         "clouds and all, so scenes can be judged by eye rather than by "
-                         "metadata. Scene-wide metric, and it only picks WHICH scenes are used "
-                         "— a Run composites them as acquired, with no per-pixel cloud masking "
-                         "(Sentinel-2/Landsat; see imagery._composite), so a high cap surfaces "
-                         "scenes clear over the AOI but cloudy elsewhere (what Planet Explorer "
-                         "shows). A Run without --max-cloud "
+                    help="max cloud cover %% to consider. 100 (or omitted, for "
+                         "--search-only) = NO CAP: the acquisitions nearest the event are "
+                         "listed, clouds and all, so scenes can be judged by eye rather than "
+                         "by metadata. With --search-only on Sentinel-2/Landsat it is the "
+                         "cloud OVER THE AOI (OmniCloudMask, the plugin's Cloud column; the "
+                         "tile's eo:cloud_cover calls snow cloud at low sun), and the search "
+                         "reads further out until each side's list is full; the notes say "
+                         "what each side left out. A Run's automatic pick "
+                         "and PlanetScope still cap the whole-scene number. Either way it only "
+                         "picks WHICH scenes are used — a Run composites them as acquired, "
+                         "with no per-pixel cloud masking (Sentinel-2/Landsat; see "
+                         "imagery._composite). A Run without --max-cloud "
                          "still caps (PlanetScope 80, Sentinel-2/Landsat 60, either one 20 "
                          "with --auto-window), since it picks scenes for you rather than "
                          "showing them to you.")
+    ap.add_argument("--show-cloudy", action="store_true",
+                    help="--search-only on Sentinel-2/Landsat (the plugin's unticked cloud "
+                         "filter): search as far out as --max-cloud would, but also list the "
+                         "scenes it hides on the dates nearest the event, so the list is "
+                         "everything the filtered search lists plus the cloudier scenes near "
+                         "the event. Ignored without --search-only.")
     ap.add_argument("--coverage", choices=["aoi", "point"], default="point",
                     help="PlanetScope coverage requirement: 'point' = scene footprint must "
                          "contain the exact epicentre (stricter; default, as the plugin "
@@ -529,12 +552,13 @@ def main():
                          "never does. See review_package.TONE_MODES. 'knee' additionally "
                          "fits its black/white points to a frame that is all snow/ice — see "
                          "--planet-no-auto-stretch; 'linear' honours --planet-white/"
-                         "--planet-black but never auto-fits. 'hdr' = one global curve: "
-                         "the knee curve plus a log shadow lift, so deep shadow AND sunlit "
-                         "snow both keep detail in one image and nothing clips at either "
-                         "end. Its white point is fitted from the scene unless "
-                         "--planet-white says otherwise; --planet-black doesn't apply "
-                         "(see review_package._highlight_hdr).")
+                         "--planet-black but never auto-fits. 'hdr' = highlights only: "
+                         "the same plain linear stretch below the knee, but the rolloff "
+                         "above it is fitted to reach white at the scene's own bright "
+                         "tail, so snow is compressed instead of blown and terrain is "
+                         "left alone. That bright-tail anchor is fitted from the scene "
+                         "unless --planet-white says otherwise; --planet-black doesn't "
+                         "apply (see review_package._highlight_hdr).")
     ap.add_argument("--planet-knee", type=float, default=None,
                     help="knee position for --planet-tone knee, on the 0-1 ramp that "
                          "--planet-white maps to white (default 0.55 -> 0.165 reflectance). "
@@ -725,6 +749,7 @@ def main():
                      pre_days=a.pre_days, post_days=a.post_days,
                      radius_scale=1.0, auto_window=a.auto_window,
                      cloud_weight=a.cloud_weight, max_cloud=a.max_cloud,
+                     show_cloudy=a.show_cloudy,
                      coverage=a.coverage, quality=a.quality, scenes=a.scenes,
                      pre_scene_ids=_id_list(a.pre_scene_ids),
                      post_scene_ids=_id_list(a.post_scene_ids))
@@ -739,12 +764,13 @@ def main():
         except Exception as e:
             traceback.print_exc()
             res = dict(pre=[], post=[], notes=[f"search failed: {e}"],
-                       failed=[f"search failed: {e}"])
+                       failed=[f"search failed: {e}"], withheld=[])
         res.update(event_id=event_id, lat=a.lat, lon=a.lon,
                    datetime_utc=a.when.isoformat(),
                    params=dict(pre_days=a.pre_days, post_days=a.post_days,
                                auto_window=a.auto_window,
                                cloud_weight=a.cloud_weight, max_cloud=a.max_cloud,
+                               show_cloudy=a.show_cloudy,
                                coverage=a.coverage, quality=a.quality,
                                prefer=a.prefer, radius_km=a.radius_km))
         search_path = os.path.join(a.out, "search.json")

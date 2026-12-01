@@ -90,35 +90,47 @@ QgsSettings().setValue(VT.HELP_SETTING, False)
 
 from landslide_groundtruth.dock import LandslideDock
 dock = LandslideDock(FakeIface())
+# Draw centerline writes gpkg_files/landslide_centerlines.gpkg into the results
+# folder — a throwaway one here, never a real project or the Documents folder.
+import tempfile
+RESULTS = tempfile.mkdtemp(prefix="volume flow ")
+dock.results_dir = lambda: RESULTS
 vol = dock.volume_tab
 project = QgsProject.instance()
 project.clear()
 dock.project_state._restore_now()
 
 print("=== the sections run in working order ===")
+# each box sits in its step-tinted frame, and the FRAME is what the tab lays out
 boxes = [w for w in vol.findChildren(QgsCollapsibleGroupBox)
-         if w.parent() is vol]
+         if w.parent().parent() is vol]
+frames = [b.parent() for b in boxes]
 titles = [b.title() for b in boxes]
 print("  ", " → ".join(titles))
-check("Outlines, Settings, Volumes, Centerline, Results, Log — no Verdict box",
+check("Outlines, Settings, Volumes, Centerline, Figure details, Results, Log — no Verdict box",
       titles == ["Outlines", "Settings", "Volumes", "Centerline && elevation drop",
-                 "Results table", "Log"])
+                 "Figure details (3D web viewer / PNG)", "Results table", "Log"])
+check("Figure details is the 3D viewer's own box, shown here, and its fields stay viewer3d/det_*",
+      boxes[4].isAncestorOf(dock.viewer3d_tab.det_volume)
+      and boxes[4].isAncestorOf(dock.viewer3d_tab.pull_vol_btn)
+      and not dock.viewer3d_tab.isAncestorOf(dock.viewer3d_tab.det_volume)
+      and any(k == "viewer3d/det_volume" for k, _w in dock.project_state._widgets))
 check("no Verdict widgets are left on the tab",
       not any(hasattr(vol, a) for a in ("verdict_combo", "analyst_edit",
                                         "verdict_note", "verdict_summary")))
 wi = vol.layout().indexOf(vol.write_btn.parentWidget())
 check("Write to layer / Copy results sit between Centerline and the results table",
       vol.copy_btn.parentWidget() is vol.write_btn.parentWidget()
-      and vol.layout().indexOf(boxes[3]) < wi < vol.layout().indexOf(boxes[4]))
-order = [vol.layout().indexOf(w) for w in boxes]
+      and vol.layout().indexOf(frames[3]) < wi < vol.layout().indexOf(frames[4]))
+order = [vol.layout().indexOf(w) for w in frames]
 mi = vol.layout().indexOf(vol.measure_btn.parentWidget())
 check("Measure sits between Settings and Volumes",
       order[1] < mi < order[2])
 check("results table and log start collapsed; the working sections open",
-      boxes[4].isCollapsed() and boxes[5].isCollapsed()
+      all(b.isCollapsed() for b in boxes[4:])      # figure details too
       and not any(b.isCollapsed() for b in boxes[:4]))
 check("the material setting is ABOVE Measure (it used to sit below the answer)",
-      vol.layout().indexOf(boxes[1]) < mi
+      vol.layout().indexOf(frames[1]) < mi
       and boxes[1].isAncestorOf(vol.material_combo))
 check("no area × thickness widgets are left on the tab",
       not any(hasattr(vol, a) for a in ("thick_best_edit", "thick_low_edit",
@@ -131,6 +143,34 @@ check("source low and high sit in the Outlines box itself, not a collapsed box",
 check("no Fit combo, no ∫Δh or DEM-differencing widgets, no Add-to-results",
       not any(hasattr(vol, a) for a in ("fit_combo", "_ddem_combo", "_pre_dem_combo",
                                         "diff_btn", "add_btn", "_layer_combo")))
+
+print("\n=== every box on every tab is tinted for its workflow step ===")
+from qgis.gui import QgsCollapsibleGroupBox as _Box
+from qgis.PyQt.QtWidgets import QToolButton
+from landslide_groundtruth import step_box as _SB, theme as _TH
+def _step_of(w):
+    p = w.parentWidget()
+    while p is not None:
+        if isinstance(p, _SB.StepFrame):
+            return p.step
+        p = p.parentWidget()
+    return None
+_inner = dock.widget().widget() if hasattr(dock.widget(), "widget") else dock.widget()
+_boxes = _inner.findChildren(_Box)
+_bare = [b.title() for b in _boxes if _step_of(b) is None]
+check(f"all {len(_boxes)} collapsible boxes sit in a step frame (untinted: {_bare})",
+      len(_boxes) >= 30 and not _bare)
+check("every step colour is in use",
+      {_step_of(b) for b in _boxes} == set(_TH.STEPS))
+for _attr in ("planet_tab", "gegd_tab", "sar_tab", "viewer3d_tab", "volume_tab"):
+    _tab = getattr(dock, _attr)
+    check(f"{_attr}: has a ? Help button",
+          any(b.text() == "? Help" for b in _tab.findChildren(QToolButton)))
+_gal = [b for b in _boxes if b.title().startswith(("Quicklook gallery", "Scene preview"))]
+check(f"galleries and scene previews are collapsible ({len(_gal)} boxes: S2, Planet, SAR)",
+      len(_gal) == 6)
+check("the SAR change detector defaults to Log-ratio alone",
+      [k for k, c in dock.sar_tab.cd_product_checks.items() if c.isChecked()] == ["logratio"])
 
 print("\n=== explanatory text behind one toggle ===")
 check(f"the tab registers its prose ({len(vol._help_labels)} labels)",
@@ -198,6 +238,8 @@ vol._draw_centerline()
 check(f"length {c.get('length')} m, in the table too",
       c.get("length") and c.get("cl_fid") is not None
       and vol.table.item(0, VT.TABLE_COLS.index("Length (m)")).text() != "—")
+check("and saved as gpkg_files/landslide_centerlines.gpkg in the results folder",
+      os.path.isfile(os.path.join(RESULTS, "gpkg_files", "landslide_centerlines.gpkg")))
 
 print("\n=== re-measuring the same slide replaces its row and keeps the centerline ===")
 vol.material_combo.setCurrentIndex(vol.material_combo.findText("Soil"))
@@ -233,7 +275,7 @@ v3._pull_volume_details()
 txt = v3.det_volume.text()
 check(f"figure volume: {txt!r}", "Larsen et al." in txt and "thickness" not in txt)
 
-print("\n=== the seismic offset: Detection lat/lon to the landslide's centre ===")
+print("\n=== the location error: Detection lat/lon to the landslide's centre ===")
 import re                                                               # noqa: E402
 from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsPointXY  # noqa: E402
 from landslide_groundtruth import verdict as V                         # noqa: E402
@@ -286,6 +328,10 @@ v3._warn = warned.append
 v3._fill_seismic_offset()
 v3._warn = _orig_warn
 check("a 2 km offset does not", not warned)
+_lay = v3.det_seis_offset.parentWidget().layout()
+_lbl = _lay.labelForField(v3.det_seis_offset) if hasattr(_lay, "labelForField") else None
+check("the field is labelled 'Location error'",
+      _lbl is not None and _lbl.text() == "Location error")
 dock.detection = None
 
 print("\n=== source low and high: their own volumes, and a wider best range ===")

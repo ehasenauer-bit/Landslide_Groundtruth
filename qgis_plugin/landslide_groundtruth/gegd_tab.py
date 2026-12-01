@@ -6,14 +6,17 @@ catalog of every WorldView / GeoEye strip over Alaska, searchable in one request
 at any map scale; each strip streamed straight onto the canvas at 0.3–0.6 m; and
 fresh collects online about 2.3 h after the satellite passes. What it does NOT
 give is radiometry: every strip arrives as 8-bit, DRA-stretched RGB (or pan for
-WorldView-1), with no NIR or SWIR. It is for looking and tracing; Fusion refuses
-it, and no layer here is named like a change index.
+WorldView-1), with no NIR or SWIR. It is for looking and tracing, and no layer
+here is named like a change index.
 
 Workflow (M1): **Use it in every tab** fills the Event box from the seismic
 detection → **Search** lists the strips that actually see the search circle,
-split before/after on the full UTC origin time, graded and ranked → the ★
-before/after pair streams onto the map by itself → **Flip** toggles the after
-strip. Three clicks from a detection to a live comparison.
+split before/after on the full UTC origin time, graded and ranked, with the ★
+before/after pair ticked → **Stream picks** puts the ticked strips on the map
+(nothing streams before that: no tile is fetched until you ask), the after
+strip on top → switch the after strip off and on in the Layers panel to compare.
+(The Flip before/after button was removed 2026-11-11 at Ethan's request; the
+after-on-top stacking it relied on is kept.)
 
 **Origin time.** The split is ``acquired < origin`` = before, on aware UTC
 datetimes. The origin is ``dock.detection.origin_utc`` when the detection matches
@@ -36,8 +39,10 @@ hand (gegd_rank is pure), so changing one costs zero requests.
 **Layers.** Streams are XYZ layers carrying ``authcfg=gegdpro`` only (see
 gegd_layers); **Stream picks** replaces only the previous stream set — never a
 clip, a scar, or anything another tab made. Footprints and the search circle are
-memory layers, rebuilt on each search. On reopen, ``gegd_layers.adopt_layers``
-finds them again by custom property, and ``<project>/gegd/<event_id>/search.json``
+memory layers that exist only while 'Show strip footprints and search circle on
+map' is ticked — off by default, as on the Sentinel-2 and PlanetScope tabs —
+rebuilt on each search while it is, and removed when it is unticked. On reopen,
+``gegd_layers.adopt_layers`` finds them again by custom property, and ``<project>/gegd/<event_id>/search.json``
 (no key, no pixels) restores the table without a request.
 
 **Key hygiene.** The key lives in the QGIS password store (``gegd_auth``); the
@@ -74,6 +79,8 @@ from . import gegd_layers as gl
 from . import gegd_rank as R
 from . import layer_group as lg
 from .flow_layout import FlowRow
+from .step_box import step_box, tinted
+from .table_fit import fit_rows
 from .gegd_tasks import KeyTestTask, SearchTask
 from .theme import (GRADE_VISUAL_FG, MISSES_EPICENTRE_FG, MUTED_FG, POST_BG, PRE_BG,
                     ROW_FG, status_css, status_html, status_text)
@@ -92,16 +99,18 @@ SENSORS = (
     ("GE01", "GeoEye-1"), ("other", "other"),
 )
 
-COLUMNS = ("Pick", "Date UTC (Δd)", "Sensor", "Off-nadir°", "Sun°", "AOI cover",
+COLUMNS = ("Pick", "Date UTC (Δd)", "AOI cover", "Sensor", "Off-nadir°", "Sun°",
            "Strip cloud %")
 COLUMN_TIPS = (
     "Tick the strips to stream with 'Stream picks'. ★ marks the recommended "
     "before/after pair: mapping-grade, close in time, a low view angle, and a sun "
-    "and relief shift similar enough between the two that Flip compares like with "
+    "and relief shift similar enough between the two that switching between them compares like with "
     "like.",
     "Acquisition time (UTC) and days from the event, negative = before. Before/after "
     "is decided on the full UTC time, so an Alaska-evening strip can carry the next "
     "day's date here; the row tooltip gives the Alaska time.",
+    "Share of the search circle the footprint covers. Red '(misses epicentre)' when "
+    "the epicentre itself lies outside the strip.",
     "WorldView-1 is panchromatic only (grey, ~0.5 m); WorldView-2/3 and GeoEye-1 "
     "stream as pansharpened colour. 'stereo' = an in-track mate seconds apart (one "
     "look from two angles, not two dates). 'ingested' = a strip someone had GEGD "
@@ -115,8 +124,6 @@ COLUMN_TIPS = (
     "sideways: ~21 m at 20° off-nadir, ~34 m at 30°.",
     "Sun elevation. Below ~25° the 8-bit DRA stretch starts to swallow shadowed "
     "slopes; below the Scene-filter minimum a strip is hidden.",
-    "Share of the search circle the footprint covers. Red '(misses epicentre)' when "
-    "the epicentre itself lies outside the strip.",
     "GEGD's cloud estimate for the WHOLE strip (often 15+ km long), not for your "
     "circle: weak evidence either way. A strip 30% cloudy can be clear over the scar, "
     "and snow is not cloud. Look at the stream to judge.",
@@ -152,7 +159,7 @@ def _wall(qdt):
 
 
 def _safe_id(text):
-    """An event id fit for a folder name ('AK2026-0808', 'event_260808_1300')."""
+    """An event id fit for a folder name ('20260808_1300', 'event_260808_1300')."""
     s = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(text or "")).strip("._-")
     return s or "event"
 
@@ -228,6 +235,22 @@ def _nearest_from_json(v):
         return None
 
 
+class _AutoHideLabel(QLabel):
+    """A label that takes no space while it has nothing to say."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.setVisible(False)
+
+    def setText(self, text):
+        super().setText(text)
+        self.setVisible(bool(text))
+
+    def clear(self):
+        super().clear()
+        self.setVisible(False)
+
+
 class GegdTab(QWidget):
     def __init__(self, dock):
         super().__init__()
@@ -252,7 +275,7 @@ class GegdTab(QWidget):
         self._filling = False            # the table is being rebuilt (ignore its signals)
         self._syncing = False            # table <-> footprint selection in progress
         self._stream_layers = []         # the current stream set (Stream picks replaces it)
-        self._compare = (None, None)     # (before, after) layers Flip works on
+        self._compare = (None, None)     # the SHOWN (before, after) stream layers
         self._stream_group = ""          # layer-tree folder of the current stream set
         self._footprint_layer = None
         self._aoi_layer = None
@@ -285,14 +308,23 @@ class GegdTab(QWidget):
             "Maxar/Vantor strips at 0.3–0.6 m from NGA's GEGD Pro, streamed straight "
             "onto the map for a before/after look at the event. Needs your own GEGD Pro "
             "API key. Display imagery (8-bit, no NIR/SWIR): for looking and tracing, "
-            "never for Fusion's change indices.")
+            "never for change indices.")
         intro.setWordWrap(True)
         intro.setStyleSheet("QLabel { color: palette(mid); }")
-        root.addWidget(intro)
+        # Work order, each box tinted for its step (theme.STEP_TINTS): connection
+        # (setup) / event (inputs) / the button row / scene filters (options) /
+        # results / Log. The intro sits behind "? Help".
+        help_toggle = self.dock.help_toggle
+        head = QHBoxLayout()
+        head.addStretch(1)
+        head.addWidget(help_toggle.button())
+        root.addLayout(head)
+        root.addWidget(help_toggle.adopt(intro))
 
-        root.addWidget(self._build_key_box())
-        root.addWidget(self._build_event_box())
-        root.addWidget(self._build_filter_box())
+        # each _group() box sits in its own tinted frame: add the frame
+        root.addWidget(self._build_key_box().parentWidget())
+        root.addWidget(self._build_event_box().parentWidget())
+        filter_frame = self._build_filter_box().parentWidget()
 
         row = FlowRow()
         self.search_btn = QPushButton("Search")
@@ -303,28 +335,23 @@ class GegdTab(QWidget):
             "touches the search circle in the window, at any map scale. The strips are "
             "split before/after on the full UTC origin time, graded (mapping / visual "
             "only / context), ranked on time gap, view angle, sun, coverage and strip "
-            "cloud, and the recommended ★ pair is streamed if 'Stream the ★ pair' is "
-            "ticked. A side that comes back empty costs one more small request, to say "
-            "where the nearest strip outside the window is. Nothing is downloaded.")
+            "cloud, and the recommended ★ pair is ticked in the Pick column. Nothing "
+            "streams until you press Stream picks. A side that comes back empty costs "
+            "one more small request, to say where the nearest strip outside the window "
+            "is. Nothing is downloaded.")
         self.search_btn.clicked.connect(self._search_clicked)
         self.stream_btn = QPushButton("Stream picks")
         self.stream_btn.setToolTip(
-            "Stream the ticked strips onto the map (the ★ pair if nothing is ticked), "
-            "replacing the previous Maxar STREAMS only — clips, scars and every other "
+            "Stream the ticked strips onto the map (the ★ pair if nothing is ticked). "
+            "Search never streams anything itself: no tile is fetched before this. "
+            "Replaces the previous Maxar STREAMS only — clips, scars and every other "
             "tab's layers are never touched. The top before/after pair is shown, after "
             "on top; any extra picks are added switched off, and a switched-off stream "
             "fetches nothing. Double-click a row to make that one strip the shown "
             "before- or after-strip without removing anything: the strip it takes over "
-            "from is switched off, and the after-strip stays on top so Flip still works.")
+            "from is switched off, and the after-strip stays on top, so switching it off in "
+            "the Layers panel shows the before-strip under it.")
         self.stream_btn.clicked.connect(self._stream_picks)
-        self.flip_btn = QPushButton("Flip before/after")
-        self.flip_btn.setToolTip(
-            "Toggle the after-strip on and off over the before-strip. QGIS keeps both "
-            "rendered, so the flip is instant and costs no requests: the fastest way to "
-            "see what moved. Both strips are orthorectified on a pre-event DEM, so "
-            "terrain that dropped shifts sideways by roughly 50·tan(incidence) per 50 m "
-            "(see Off-nadir°); the ★ pair is chosen so that shift is similar in both.")
-        self.flip_btn.clicked.connect(self._flip)
         self.zoom_btn = QPushButton("Zoom to search area")
         self.zoom_btn.setToolTip(
             "Frame the search circle on the canvas. Use this rather than QGIS's own "
@@ -335,7 +362,7 @@ class GegdTab(QWidget):
         self.cancel_btn.setToolTip("Stop the search or key test in flight. The table "
                                    "keeps the previous results.")
         self.cancel_btn.clicked.connect(self._cancel)
-        for b in (self.search_btn, self.stream_btn, self.flip_btn, self.zoom_btn,
+        for b in (self.search_btn, self.stream_btn, self.zoom_btn,
                   self.cancel_btn):
             row.addWidget(b)
         root.addWidget(row)
@@ -344,7 +371,10 @@ class GegdTab(QWidget):
         self._progress.setRange(0, 0)
         self._progress.hide()
         root.addWidget(self._progress)
-        self._summary_label = QLabel()
+        root.addWidget(filter_frame)
+        # Hides itself while empty: an empty word-wrapped label still takes a
+        # line, which showed as dead space between Scene filters and Results.
+        self._summary_label = _AutoHideLabel()
         self._summary_label.setWordWrap(True)
         self._summary_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         root.addWidget(self._summary_label)
@@ -355,11 +385,11 @@ class GegdTab(QWidget):
             "row's tooltip. Re-ranks what is already in hand: no request.")
         self._show_hidden_btn.toggled.connect(self._toggle_hidden)
         self._show_hidden_btn.hide()
-        hid = FlowRow()
-        hid.addWidget(self._show_hidden_btn)
-        root.addWidget(hid)
+        # added bare, not in a FlowRow: a hidden widget takes no layout space,
+        # but a row holding one still does
+        root.addWidget(self._show_hidden_btn, 0, Qt.AlignmentFlag.AlignLeft)
 
-        root.addWidget(self._build_results_box())
+        root.addWidget(tinted("results", self._build_results_box()))
 
         logbox = QgsCollapsibleGroupBox("Log")
         logbox.setSaveCollapsedState(False)
@@ -370,21 +400,22 @@ class GegdTab(QWidget):
         self._log.setMaximumBlockCount(1000)
         self._log.setMinimumHeight(90)
         lv.addWidget(self._log)
-        root.addWidget(logbox)
+        root.addWidget(tinted("advanced", logbox))
         root.addStretch(1)
 
-    def _group(self, title, collapsed):
+    def _group(self, title, collapsed, step):
         """A collapsible group ("drop-down") and its form, opened the same way every
-        session (setSaveCollapsedState(False), as dock.py's and Planet's boxes)."""
-        box = QgsCollapsibleGroupBox(title)
-        box.setSaveCollapsedState(False)
-        box.setCollapsed(collapsed)
+        session (setSaveCollapsedState(False), as dock.py's and Planet's boxes).
+        The box sits in a frame tinted for `step` — box.parentWidget() — and that
+        frame is what goes into the layout."""
+        _frame, box = step_box(step, title, collapsed=collapsed)
         form = QFormLayout(box)
         form.setContentsMargins(6, 4, 6, 4)
         return box, form
 
     def _build_key_box(self):
-        box, form = self._group("Maxar/Vantor GEGD Pro connection", collapsed=False)
+        box, form = self._group("Maxar/Vantor GEGD Pro connection", collapsed=False,
+                                step="setup")
         self._key_box = box
         self.key_edit = QLineEdit()
         self.key_edit.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
@@ -446,7 +477,8 @@ class GegdTab(QWidget):
         return box
 
     def _build_event_box(self):
-        box, form = self._group("Event location and time", collapsed=False)
+        box, form = self._group("Event location and time", collapsed=False,
+                                step="inputs")
         self._event_label = QLabel()
         self._event_label.setWordWrap(True)
         self._event_label.setTextFormat(Qt.TextFormat.RichText)
@@ -470,6 +502,7 @@ class GegdTab(QWidget):
             "Radius of the search circle around the epicentre. A strip is listed only if "
             "its footprint touches this circle (checked here, not just by the server's "
             "box). 'Use it in every tab' sets it to 15 km.")
+        # Search radius stays in the event box (Ethan, 2026-11-11): it is the AOI.
         form.addRow("Search radius", self.radius_spin)
 
         self.dt_edit = QDateTimeEdit()
@@ -536,7 +569,7 @@ class GegdTab(QWidget):
         return box
 
     def _build_filter_box(self):
-        box, form = self._group("Scene filters", collapsed=True)
+        box, form = self._group("Scene filters", collapsed=True, step="options")
         self.ona_max_spin = QDoubleSpinBox()
         self.ona_max_spin.setRange(0.0, 45.0)
         self.ona_max_spin.setDecimals(1)
@@ -599,13 +632,6 @@ class GegdTab(QWidget):
             "Daily Take is collected this far north, X-band SAR may be the only VHR "
             "after-look.")
         form.addRow(self.third_party_check)
-        self.auto_stream_check = QCheckBox("Stream the ★ pair as soon as Search finishes")
-        self.auto_stream_check.setChecked(True)
-        self.auto_stream_check.setToolTip(
-            "After a search, put the recommended before/after pair on the map straight "
-            "away (after on top), replacing the previous Maxar streams. Off: nothing is "
-            "streamed until you press Stream picks.")
-        form.addRow(self.auto_stream_check)
 
         self.ona_max_spin.valueChanged.connect(self._schedule_rerank)
         self.sun_min_spin.valueChanged.connect(self._schedule_rerank)
@@ -624,21 +650,23 @@ class GegdTab(QWidget):
         row = FlowRow()
         self._clear_sel_btn = QPushButton("Clear selection")
         self._clear_sel_btn.setToolTip(
-            "Deselect every row and its footprint on the map. Selecting a row "
-            "highlights that strip's footprint in yellow so you can see where it "
-            "lies; this takes the highlight off again. The map's own 'Deselect "
-            "Features from All Layers' does the same.")
+            "Deselect every row and its footprint on the map. With footprints shown, "
+            "selecting a row highlights that strip's footprint in yellow so you can "
+            "see where it lies; this takes the highlight off again. The map's own "
+            "'Deselect Features from All Layers' does the same.")
         self._clear_sel_btn.clicked.connect(self._clear_selection)
         row.addWidget(self._clear_sel_btn)
-        self.show_outlines_check = QCheckBox("Show footprints and search circle")
-        self.show_outlines_check.setChecked(True)
-        self.show_outlines_check.setToolTip(
-            "The blue (before) and green (after) strip outlines and the red search "
-            "circle with its epicentre cross. Untick for a clean look at the imagery; "
-            "a new Search keeps them hidden until this is ticked again. Hiding them "
-            "also clears the selection, so no yellow highlight is left behind.")
-        self.show_outlines_check.toggled.connect(self._apply_outlines)
-        row.addWidget(self.show_outlines_check)
+        self.footprint_check = QCheckBox("Show strip footprints and search circle on map")
+        self.footprint_check.setChecked(False)
+        self.footprint_check.setToolTip(
+            "Draw the strip outlines (before = blue, after = green) and the red search "
+            "circle with its epicentre cross. Off by default, as on the Sentinel-2 and "
+            "PlanetScope tabs. While ticked they stay on the map and are redrawn after "
+            "each Search and filter change; selecting a row then highlights its "
+            "footprint in yellow, and selecting a footprint selects its row. Untick to "
+            "take them off the map again. No request either way.")
+        self.footprint_check.toggled.connect(self._on_footprint_toggle)
+        row.addWidget(self.footprint_check)
         v.addWidget(row)
         t = QTableWidget(0, len(COLUMNS))
         t.setHorizontalHeaderLabels(list(COLUMNS))
@@ -649,7 +677,7 @@ class GegdTab(QWidget):
         t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         t.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         t.horizontalHeader().setStretchLastSection(True)
-        t.setMinimumHeight(200)
+        fit_rows(t, 200)      # no taller than its rows (table_fit), 200 px floor
         t.setWordWrap(False)
         t.itemSelectionChanged.connect(self._on_table_selection)
         t.itemDoubleClicked.connect(self._on_double_click)
@@ -676,6 +704,9 @@ class GegdTab(QWidget):
         self._connect(project.readProject, self._on_project_read)
         self._connect(project.cleared, self._on_project_cleared)
         self._connect(project.layersWillBeRemoved, self._on_layers_removed)
+        render_starting = getattr(self.canvas, "renderStarting", None)   # tests: a stub
+        if render_starting is not None:
+            self._connect(render_starting, self._on_render_starting)
 
     def _connect(self, signal, slot):
         signal.connect(slot)
@@ -1157,9 +1188,9 @@ class GegdTab(QWidget):
             + ".")
         for m in ranked.messages:
             self._log_line("  " + m)
-        star = [r for r in (ranked.star_pre, ranked.star_post) if r is not None]
-        if star and self.auto_stream_check.isChecked():
-            self._stream_strips(star, replace=True)
+        if ranked.star_pre is not None or ranked.star_post is not None:
+            self._log_line("The ★ pair is ticked in the Pick column; press Stream picks "
+                           "to put it on the map.")
         self._rebuild_vectors(aoi=True)
         path = self._save_search()
         if path:
@@ -1269,7 +1300,9 @@ class GegdTab(QWidget):
         if not r.covers_epicentre:
             cover += " (misses epicentre)"
         cloud = "—" if s.cloud is None else f"{100.0 * s.cloud:.1f}"
-        items = [pick] + [QTableWidgetItem(x) for x in (date, sensor, ona, sun, cover, cloud)]
+        text = {"Date UTC (Δd)": date, "AOI cover": cover, "Sensor": sensor,
+                "Off-nadir°": ona, "Sun°": sun, "Strip cloud %": cloud}
+        items = [pick] + [QTableWidgetItem(text[h]) for h in COLUMNS[1:]]
         tip = self._row_tip(r)
         muted = r.hidden_reason is not None or r.grade != "mapping"
         for it in items:
@@ -1281,29 +1314,12 @@ class GegdTab(QWidget):
             if muted:
                 f = it.font(); f.setItalic(True); it.setFont(f)
         if r.grade == "visual":
-            items[3].setForeground(QBrush(GRADE_VISUAL_FG))
+            items[COLUMNS.index("Off-nadir°")].setForeground(QBrush(GRADE_VISUAL_FG))
         if not r.covers_epicentre:
-            items[5].setForeground(QBrush(MISSES_EPICENTRE_FG))
+            items[COLUMNS.index("AOI cover")].setForeground(QBrush(MISSES_EPICENTRE_FG))
         if r.star:
             f = pick.font(); f.setBold(True); pick.setFont(f)
         return items
-
-    def strip_cells(self, feature_id):
-        """One strip as this tab's table prints it, or None when the current
-        search does not list it (hidden rows included).
-
-        {"side", "acq_utc", "gap_days"} plus the cell text under each COLUMNS
-        heading. For the 3D viewer's scene CSV: a streamed strip has no file to
-        read its metadata back from, so its row comes from here."""
-        ranked = self._ranked
-        if ranked is None or not feature_id:
-            return None
-        for r in list(ranked.pre) + list(ranked.post):
-            if r.strip.feature_id == feature_id:
-                cells = {h: it.text() for h, it in zip(COLUMNS, self._row_items(r))}
-                cells.update(side=r.side, acq_utc=r.strip.acq_utc, gap_days=r.gap_days)
-                return cells
-        return None
 
     def _row_tip(self, r):
         """Everything the seven columns leave out, for the row tooltip."""
@@ -1416,10 +1432,14 @@ class GegdTab(QWidget):
                        lg.radius_tag(s["r_km"]), "search area")
 
     def _rebuild_vectors(self, aoi=False):
-        """Footprints (and with `aoi`, the search circle) for the current ranking.
-        Memory layers, replaced each time: free, and no scale gate."""
+        """Footprints (and with `aoi`, the search circle) for the current ranking,
+        while the footprint box is ticked; with it unticked there are none on the
+        map. Memory layers, replaced each time: free, and no scale gate."""
         s = self._search
         if s is None or self._ranked is None or self._torn_down:
+            return
+        if not self.footprint_check.isChecked():
+            self._clear_vectors()
             return
         group = self._vector_group()
         if aoi or self._aoi_layer is None:
@@ -1441,24 +1461,35 @@ class GegdTab(QWidget):
         lg.add_to_group(lyr, group)
         self._footprint_layer = lyr
         self._hook_footprints()
-        self._apply_outlines(only_hide=True)
 
-    def _apply_outlines(self, *_, only_hide=False):
-        """Show or hide the footprints and the search circle (layer-tree visibility,
-        so a hidden layer costs nothing to draw). Hiding also clears the selection.
-
-        `only_hide` is for new or adopted layers: they arrive visible, so only an
-        unticked box needs applying, and a layer the user switched off by hand in the
-        Layers panel is not switched back on behind their back."""
-        on = self.show_outlines_check.isChecked()
-        if on and only_hide:
-            return
-        for lyr in (self._footprint_layer, self._aoi_layer):
-            node = self._node(lyr)
-            if node is not None:
-                node.setItemVisibilityChecked(on)
+    def _on_footprint_toggle(self, on):
+        """Tick: draw the footprints and the search circle for the strips in hand,
+        highlighting the rows already selected. Untick: take both off the map, as
+        the Sentinel-2 and PlanetScope tabs do. No request either way."""
         if not on:
-            self._clear_selection()
+            self._clear_vectors()
+            return
+        self._rebuild_vectors(aoi=True)
+        if self._footprint_layer is not None:
+            self._select_footprints({r.strip.feature_id for r in self._selected_rows()})
+
+    def _clear_vectors(self):
+        """Remove the footprints and the search circle — never a stream."""
+        fp, aoi = self._footprint_layer, self._aoi_layer
+        self._footprint_layer = self._aoi_layer = None
+        self._fp_ids = {}
+        self._unhook_footprints()
+        for lyr in (fp, aoi):
+            if lyr is not None:
+                lg.remove_layer(lyr)
+
+    def _unhook_footprints(self):
+        lyr, self._fp_hooked = self._fp_hooked, None
+        if lyr is not None:
+            try:
+                lyr.selectionChanged.disconnect(self._on_fp_selection)
+            except (TypeError, RuntimeError):
+                pass
 
     def _clear_selection(self):
         """Deselect every row and every footprint on the map."""
@@ -1611,7 +1642,7 @@ class GegdTab(QWidget):
         if made:
             names = ", ".join(("★ " if x.star else "") + x.strip.label
                               for x in order if id(x) in made)
-            self._log_line(f"Streaming {names} (after on top; Flip toggles it).")
+            self._log_line(f"Streaming {names} (after on top; switch it off in the Layers panel to compare).")
         self._update_buttons()
         return [made[id(x)] for x in order if id(x) in made]
 
@@ -1643,9 +1674,9 @@ class GegdTab(QWidget):
     def _add_streams(self, rows):
         """Double-click: add strips beside the current stream set, removing nothing.
 
-        Each one becomes the SHOWN strip of its side of the Flip pair and lands
-        where Flip needs it: a new after-strip directly above the current after, a
-        new before-strip directly below it, so the after stays on top and Flip
+        Each one becomes the SHOWN strip of its side of the compare pair and lands
+        where comparing needs it: a new after-strip directly above the current after, a
+        new before-strip directly below it, so the after stays on top and hiding it
         still reveals the before. The strip it takes over from is switched off
         (kept, fetching nothing). A strip already streamed is moved and switched
         on, never added twice."""
@@ -1674,8 +1705,7 @@ class GegdTab(QWidget):
         for x, _l in made:
             self._log_line(f"Streaming {x.strip.label} as the shown "
                            f"{'before' if x.side == 'pre' else 'after'}-strip; the one it "
-                           "replaces stays in the list, switched off (Flip toggles the "
-                           "after-strip).")
+                           "replaces stays in the list, switched off.")
         self._update_buttons()
         return [lyr for _x, lyr in made]
 
@@ -1688,7 +1718,7 @@ class GegdTab(QWidget):
         return 0
 
     def _place_stream(self, lyr, side, fresh):
-        """Put `lyr` where Flip needs it (see _add_streams): an after-strip directly
+        """Put `lyr` where comparing needs it (see _add_streams): an after-strip directly
         above the pair's after-strip, a before-strip directly below it. With no
         after-strip on the map, beside the before-strip; with neither, at the top of
         the stream folder. An existing layer is moved (clone, then remove: the layer
@@ -1732,21 +1762,12 @@ class GegdTab(QWidget):
             self._log_line(f"QGIS rejected the stream layer for {x.strip.label}.")
             return None
         if self._search:
-            gl.set_props(lyr, event_id=self._search.get("event_id", ""))
+            s = self._search
+            gl.set_props(lyr, event_id=s.get("event_id", ""))
+            # Tiles only inside the search box: panning or zooming out beyond it
+            # costs no GEGD requests.
+            gl.clip_stream(lyr, s["lat"], s["lon"], s["r_km"])
         return lyr
-
-    def _flip(self):
-        """Toggle the after-strip of the compare pair (no request: both are rendered)."""
-        before, after = self._compare
-        node_a = self._node(after)
-        if node_a is None:
-            self._warn("Stream a before/after pair first (Search, or Stream picks).")
-            self._update_buttons()
-            return
-        node_b = self._node(before)
-        if node_b is not None and not node_b.itemVisibilityChecked():
-            node_b.setItemVisibilityChecked(True)
-        node_a.setItemVisibilityChecked(not node_a.itemVisibilityChecked())
 
     # ================================================================ map
     def _zoom(self):
@@ -1915,8 +1936,36 @@ class GegdTab(QWidget):
             self._adopt()
             if self._search is None:
                 self._restore_search()
+            self._clip_streams()
         except RuntimeError:
             pass
+
+    def _clip_streams(self):
+        """Clip every adopted stream to its search box: the one stored on the layer,
+        or, for a stream made before streams were clipped, the restored search's
+        box when it is the same event. A reopened project loses the clip."""
+        s = self._search
+        for lyr in list(self._stream_layers):
+            try:
+                if gl.stored_clip(lyr) is not None:
+                    changed = gl.reapply_clip(lyr)
+                elif s and gl.get_prop(lyr, "event_id") in ("", s.get("event_id")):
+                    gl.clip_stream(lyr, s["lat"], s["lon"], s["r_km"])
+                    changed = True
+                else:
+                    changed = False
+                if changed:
+                    lyr.triggerRepaint()
+            except RuntimeError:
+                continue
+
+    def _on_render_starting(self):
+        """QGIS 4's reload (F5) puts a stream back at whole-world extent with no
+        signal; re-clip it here and redraw. The render that just started is
+        replaced, so its tile requests are cancelled."""
+        for lyr in list(self._stream_layers):
+            if gl.reapply_clip(lyr):
+                lyr.triggerRepaint()
 
     def _adopt(self):
         found = gl.adopt_layers(QgsProject.instance())
@@ -1934,7 +1983,10 @@ class GegdTab(QWidget):
                 self._stream_group = parent.name()
                 break
         self._hook_footprints()
-        self._apply_outlines(only_hide=True)
+        if not self.footprint_check.isChecked():
+            # a project saved with them shown (before 1.0.1 they always were):
+            # off means no footprint layers at all
+            self._clear_vectors()
         self._update_buttons()
 
     def _pair_from(self, layers):
@@ -2067,7 +2119,6 @@ class GegdTab(QWidget):
         self.cancel_btn.setEnabled(busy or self._key_task is not None)
         self.test_key_btn.setEnabled(self._key_task is None)
         self.stream_btn.setEnabled(have)
-        self.flip_btn.setEnabled(self._node(self._compare[1]) is not None)
         self.zoom_btn.setEnabled(self._search is not None or self._latlon() is not None)
 
     def _log_line(self, line):
@@ -2103,10 +2154,4 @@ class GegdTab(QWidget):
             except (TypeError, RuntimeError):
                 pass
         self._signals = []
-        lyr = self._fp_hooked
-        self._fp_hooked = None
-        if lyr is not None:
-            try:
-                lyr.selectionChanged.disconnect(self._on_fp_selection)
-            except (TypeError, RuntimeError):
-                pass
+        self._unhook_footprints()

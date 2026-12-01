@@ -15,7 +15,7 @@ from qgis.PyQt.QtWidgets import (
     QLineEdit, QComboBox, QSlider, QDoubleSpinBox, QDateTimeEdit, QProgressBar,
     QPlainTextEdit, QFileDialog, QCheckBox, QTableWidget,
     QTableWidgetItem, QSplitter, QToolButton, QScrollArea, QGridLayout,
-    QTabWidget,
+    QTabWidget, QSizePolicy,
 )
 from qgis.core import (Qgis, 
     QgsProject, QgsApplication, QgsRasterLayer, QgsVectorLayer, QgsSettings,
@@ -36,6 +36,8 @@ from . import coord_paste
 from . import hdr_render
 from . import layer_group as lg
 from .flow_layout import FlowRow
+from .step_box import HelpToggle, advanced_box, step_box, tinted
+from .table_fit import bound_height, fit_rows
 
 # label -> --prefer value. PlanetScope lives in its own tab now (separate
 # Data/Orders/Tiles system); this tab covers only the Planetary Computer STAC
@@ -52,17 +54,17 @@ SOURCES = [
 # What a run downloads unless the user says otherwise: one picture and one
 # change raster (chosen 2026-10-21). HDR is the picture — it keeps detail in
 # deep shadow AND sunlit snow, where HONC's cube root flattens most of a glacier
-# frame — and dBright is the change evidence, the optical measure Fusion
-# recommends and preselects. Before this it was HONC + dNDVI + dNDSI + dBright,
-# and before that HONC alone, which could not answer the question the plugin
-# exists to answer. dNDSI and dNDVI stay one tick away: dNDSI for snow and ice
-# that dBright misses, dNDVI for the vegetated coastal events.
+# frame — and dBright is the change evidence. Before this it was HONC + dNDVI +
+# dNDSI + dBright, and before that HONC alone, which could not answer the
+# question the plugin exists to answer. dNDSI and dNDVI stay one tick away:
+# dNDSI for snow and ice that dBright misses, dNDVI for the vegetated coastal
+# events.
 #
 # swir_falsecolor is deliberately NOT here despite being excellent to look at.
-# It is a single-date 3-band composite, not a change detector: Fusion never
-# reads it, it cannot be differenced, and PlanetScope — the primary source —
-# has no SWIR bands at all, so defaulting it on does nothing on a Planet run.
-# It stays one tick away for interpreting a scene by eye.
+# It is a single-date 3-band composite, not a change detector: it cannot be
+# differenced, and PlanetScope — the primary source — has no SWIR bands at all,
+# so defaulting it on does nothing on a Planet run. It stays one tick away for
+# interpreting a scene by eye.
 DEFAULT_SCENE = "highlight_natural"      # kept: project_state and older code read it
 DEFAULT_SCENES = ("highlight_hdr", "dbright")
 SCENES = [
@@ -149,6 +151,7 @@ from .theme import (            # noqa: F401  (re-exported for the other tabs)
     PRE_BG, POST_BG, ROW_FG, MUTED_FG,
     CLOUD_CLEAR, CLOUD_SOME, CLOUD_HEAVY, CLOUD_UNKNOWN,
     CLOUD_GREEN_MAX, CLOUD_AMBER_MAX, CLOUD_SNOW_MARK,
+    COVER_GREEN_MIN, COVER_AMBER_MIN, cloud_color, coverage_color,
     STATUS_COLORS,
     status_css, status_text, status_html, invalid_field_css,
 )
@@ -247,6 +250,36 @@ def _change_kind(name):
             return key
     return ""
 
+
+def count_dates(rows):
+    """Distinct acquisition dates among candidate rows, per source. A Sentinel-2
+    pass over the search box is 2-3 MGRS tile rows of one date (see
+    imagery._group_passes), so the row count alone overstates the dates."""
+    return len({(c.get("source"), (c.get("date") or "")[:10]) for c in rows})
+
+
+def search_summary(result):
+    """The message-bar line for a finished Sentinel-2 / Landsat search: scenes and
+    dates found per side, then how many scenes the window held that are not listed
+    (search.json 'withheld', summed over sources and sides; the Log carries the
+    per-side lines from imagery._withheld_notes). Those used to reach only the Log,
+    and a side that filled said nothing at all (2026-11-20 audit)."""
+    pre, post = result.get("pre", []), result.get("post", [])
+    msg = (f"Found {len(pre)} pre / {len(post)} post candidate scenes on "
+           f"{count_dates(pre)} / {count_dates(post)} dates (no orders placed).")
+    w = result.get("withheld") or []
+    hidden = sum(r.get("hidden", 0) for r in w)
+    far = sum(r.get("unlisted", 0) for r in w)
+    if hidden or far:
+        caps = {r.get("cap") for r in w if r.get("hidden")}
+        than = f" than {caps.pop():.0f}%" if len(caps) == 1 else ""
+        parts = ([f"{hidden} cloudier{than}"] if hidden else []) + (
+            [f"{far} farther from the event"] if far else [])
+        msg += (" Not listed: " + ", ".join(parts)
+                + " (the Log says which side and why).")
+    return msg
+
+
 class LandslideDock(QgsDockWidget):
     def __init__(self, iface):
         super().__init__("Landslide Ground-Truthing")
@@ -254,6 +287,8 @@ class LandslideDock(QgsDockWidget):
         self.canvas = iface.mapCanvas()
         self.task = None
         self.settings = QgsSettings()
+        # One switch for every tab's "? Help" button (step_box.HelpToggle).
+        self.help_toggle = HelpToggle(self.settings)
         self.detection = None        # the seismic record; see detection.py
         from collections import deque
         self._log_tail = deque(maxlen=80)   # for report_failure
@@ -326,7 +361,6 @@ class LandslideDock(QgsDockWidget):
         (the Planetary Computer STAC pipeline) and a PlanetScope tab (Planet's own
         Data/Orders/Tiles system). Setup is shared because every imagery tab
         launches the SAME pipeline subprocess (pipeline_launch)."""
-        from .fusion_tab import FusionTab
         from .gegd_tab import GegdTab
         from .planet_tab import PlanetTab
         from .sar_tab import SarTab
@@ -335,8 +369,9 @@ class LandslideDock(QgsDockWidget):
         container = QWidget()
         outer = QVBoxLayout(container)
         outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(self._build_env_box())
-        outer.addWidget(self._build_detection_box())
+        # Tinted by workflow step (theme.STEP_TINTS): setup grey, inputs violet.
+        outer.addWidget(tinted("setup", self._build_env_box()))
+        outer.addWidget(tinted("inputs", self._build_detection_box()))
 
         tabs = QTabWidget()
         tabs.addTab(self._build_ui(), "Sentinel-2 / Landsat")
@@ -347,12 +382,7 @@ class LandslideDock(QgsDockWidget):
         self.gegd_tab = GegdTab(self)
         tabs.addTab(self.gegd_tab, "Maxar VHR (GEGD)")
         self.sar_tab = SarTab(self)
-        tabs.addTab(self.sar_tab, "SAR (Sentinel-1)")
-        # Consumes the two tabs above rather than searching for imagery itself:
-        # one optical change raster AND one SAR change raster into a single
-        # landslide score. Sits after them because that is the workflow order.
-        self.fusion_tab = FusionTab(self)
-        tabs.addTab(self.fusion_tab, "Fusion")
+        tabs.addTab(self.sar_tab, "SAR")
         self.viewer3d_tab = Viewer3DTab(self)
         tabs.addTab(self.viewer3d_tab, "3D viewer")
         # The one tab that consumes the review step's output rather than
@@ -386,7 +416,7 @@ class LandslideDock(QgsDockWidget):
             "run in a separate Python that the plugin installs once: about "
             f"{environment.DOWNLOAD_MB} MB to download, "
             f"{environment.DISK_GB:.1f} GB on disk, usually under 10 minutes. "
-            "Volume, Fusion, Maxar VHR (with a GEGD key) and the 3D viewer on a DEM "
+            "Volume, Maxar VHR (with a GEGD key) and the 3D viewer on a DEM "
             "you load work without it.")
         intro.setWordWrap(True)
         v.addWidget(intro)
@@ -455,10 +485,9 @@ class LandslideDock(QgsDockWidget):
             (of, "Results (unsaved projects)", self.out_edit, self._pick_out,
              "leave blank for Documents/Landslide Ground-Truthing",
              "A SAVED project keeps every tab's results — PlanetScope, Sentinel-2/"
-             "Landsat, SAR, Fusion, volume, 3D — in its own folder, beside its "
+             "Landsat, SAR, volume, 3D — in its own folder, beside its "
              ".qgz, so switching projects switches the files with it. This folder "
-             "is used only until the project is saved, and for data every project "
-             "shares (the RGI glacier outlines)."),
+             "is used only until the project is saved."),
         )
         for form, label, edit, picker, placeholder, tip in rows:
             edit.setPlaceholderText(placeholder)
@@ -653,7 +682,7 @@ class LandslideDock(QgsDockWidget):
         Each project then keeps its files beside its .qgz, and opening another
         project moves new results with it. A project that hasn't been saved has no
         folder yet, so it falls back to shared_dir(). Tabs add their own subfolder
-        (planet/, sar/, fusion/, viewer3d/ …) exactly as they did under
+        (planet/, sar/, viewer3d/ …) exactly as they did under
         out/interactive."""
         project = QgsProject.instance()
         path = project.absolutePath()
@@ -663,8 +692,7 @@ class LandslideDock(QgsDockWidget):
 
     def shared_dir(self):
         """The Setup box's 'Results (unsaved projects)' folder: results of a project
-        not saved yet, and data every project reuses (the RGI glacier archive, which
-        needs an Earthdata login to fetch again).
+        not saved yet.
 
         Blank falls back to <tools folder>/out/interactive when an own tools folder
         is set (a development checkout, as before), else to
@@ -767,15 +795,18 @@ class LandslideDock(QgsDockWidget):
             "search radius.")
         hint.setWordWrap(True)
         hint.setStyleSheet("QLabel { color: palette(mid); }")
-        v.addWidget(hint)
+        v.addWidget(self.help_toggle.adopt(hint))     # behind "? Help"
 
         form = QFormLayout()
+        # Read-only, so it is never saved into the project either (project_state
+        # skips read-only fields): an old project's typed ID can't come back.
         self.det_id_edit = QLineEdit()
-        self.det_id_edit.setPlaceholderText("AK2026-0204   (filled in from the date if left blank)")
+        self.det_id_edit.setReadOnly(True)
+        self.det_id_edit.setPlaceholderText("YYYYMMDD_HHMM, from the origin time")
         self.det_id_edit.setToolTip(
-            "The catalogue key for this event. It is stamped onto the output "
-            "filenames and the exported CSV so the results can be joined back "
-            "to the detection catalogue.")
+            "The event's ID: its origin time (UTC) as YYYYMMDD_HHMM, set from the "
+            "origin time below. It is stamped onto the output filenames and the "
+            "metadata CSV (<Event ID>_remote_sensing.csv).")
         form.addRow("Event ID", self.det_id_edit)
 
         self.det_time_edit = QDateTimeEdit(QDateTime.currentDateTimeUtc())
@@ -796,7 +827,7 @@ class LandslideDock(QgsDockWidget):
         form.addRow("Longitude", self.det_lon_edit)
         v.addLayout(form)
 
-        for w in (self.det_id_edit, self.det_lat_edit, self.det_lon_edit):
+        for w in (self.det_lat_edit, self.det_lon_edit):
             w.textChanged.connect(self._read_detection)
         self.det_time_edit.dateTimeChanged.connect(self._read_detection)
 
@@ -843,7 +874,7 @@ class LandslideDock(QgsDockWidget):
 
     def _read_detection(self, *_):
         """Rebuild the Detection from the fields, and echo it back."""
-        from .detection import Detection
+        from .detection import Detection, event_id_for
         lat = self._num_or_none(self.det_lat_edit)
         lon = self._num_or_none(self.det_lon_edit)
         warn = []
@@ -857,29 +888,26 @@ class LandslideDock(QgsDockWidget):
             warn.append(f"Longitude {lon:+g} is POSITIVE (eastern hemisphere). "
                         "Alaska and the Yukon are negative — check for a dropped "
                         "minus sign.")
-        det = Detection(
-            event_id=self.det_id_edit.text().strip(),
-            origin_utc=self.det_time_edit.dateTime().toPyDateTime(),
-            lat=lat, lon=lon)
-        if not det.event_id and det.origin_utc:
-            det.event_id = f"AK{det.origin_utc:%Y-%m%d}"
+        det = Detection(origin_utc=self.det_time_edit.dateTime().toPyDateTime(),
+                        lat=lat, lon=lon)
+        det.event_id = event_id_for(det.origin_utc)
+        self.det_id_edit.setText(det.event_id)
         self.detection = det if det.is_locatable() else None
         self._render_detection(warn)
 
     def _clear_detection(self):
-        for w in (self.det_id_edit, self.det_lat_edit, self.det_lon_edit):
+        for w in (self.det_lat_edit, self.det_lon_edit):
             w.clear()
         self.detection = None
         self._render_detection()
 
     # "Try an example": the Iliamna Volcano landslide of 2026-08-08, the event the
-    # plugin's Volume, Fusion and SAR work was developed on (event id, origin time
-    # UTC, lat, lon).
-    EXAMPLE_EVENT = ("AK2026-0808", "2026-08-08 13:00:00", "60.0265", "-153.0559")
+    # plugin's Volume, Fusion and SAR work was developed on (origin time UTC, lat,
+    # lon; its event ID follows from the time: 20260808_1300).
+    EXAMPLE_EVENT = ("2026-08-08 13:00:00", "60.0265", "-153.0559")
 
     def _load_example(self):
-        eid, when, lat, lon = self.EXAMPLE_EVENT
-        self.det_id_edit.setText(eid)
+        when, lat, lon = self.EXAMPLE_EVENT
         self.det_time_edit.setDateTime(QDateTime.fromString(when, "yyyy-MM-dd HH:mm:ss"))
         self.det_lat_edit.setText(lat)
         self.det_lon_edit.setText(lon)
@@ -967,14 +995,43 @@ class LandslideDock(QgsDockWidget):
 
     # ---------- Sentinel-2 / Landsat tab ----------
     def _build_ui(self):
+        """Top to bottom in the order the work is done, each box tinted for its
+        step (theme.STEP_TINTS):
+
+          Find scenes       where, when, which satellite, then the one button
+                            row: Search / Preview, Preview on map, Run, Cancel
+          Layers to export  which products the Run writes
+          Mark a spot       a red X or blue circle at typed or clicked
+                            coordinates; Show notes opens the table. Closed
+          Candidate scenes  the table to tick, footprints, gallery, browse image
+          Advanced          rarely-changed: the point/area layers
+          Log
+
+        NASA Earthdata (optional account, closed) sits first, above Find scenes.
+
+        Prose sits behind "? Help"; tooltips carry the detail either way."""
         w = QWidget()
         root = QVBoxLayout(w)
+        root.setSpacing(8)
 
-        # --- NASA Earthdata login (drop-down) ---
-        root.addWidget(self._build_earthdata_box())
+        head = QHBoxLayout()
+        head.addStretch(1)
+        head.addWidget(self.help_toggle.button())
+        root.addLayout(head)
+        root.addWidget(self.help_toggle.label(
+            "Search / Preview lists the scenes around the event — free, nothing "
+            "is downloaded. Tick the before and after scenes you want, choose "
+            "the layers to export, then Run."))
+
+        # Optional account: first, as setup is on every tab, and closed.
+        root.addWidget(tinted("setup", self._build_earthdata_box()))
 
         # --- event inputs ---
-        form = QFormLayout()
+        find_frame, find_box = step_box("inputs", "Find scenes")
+        form = QFormLayout(find_box)
+        # Rarely changed: the point / area layers. Closed.
+        adv_frame, adv_box = advanced_box()
+        adv_form = QFormLayout(adv_box)
         self.lat_edit = QLineEdit()
         self.lat_edit.setPlaceholderText("e.g. 59.906992  (or paste '59.9070, -149.8233')")
         # No QDoubleValidator here on purpose. It rejected any string containing a
@@ -1018,6 +1075,10 @@ class LandslideDock(QgsDockWidget):
         self.radius_spin.setSingleStep(0.5)
         self.radius_spin.setValue(5.0)
         self.radius_spin.setSuffix(" km")
+        self.radius_spin.setToolTip(
+            "How far around the epicentre to search. 'Use it in every tab' in "
+            "the Detection box sets this to 15 km.")
+        # Search radius stays in the event box (Ethan, 2026-11-11): it is the AOI.
         form.addRow("Search radius", self.radius_spin)
 
         self.dt_edit = QDateTimeEdit(QDateTime.currentDateTimeUtc())
@@ -1043,7 +1104,7 @@ class LandslideDock(QgsDockWidget):
         pa_row = QHBoxLayout()
         pa_row.addWidget(self.point_area_combo, 1)
         pa_row.addWidget(add_pa_btn)
-        form.addRow("Point and area", pa_row)
+        adv_form.addRow("Point and area", pa_row)
 
         self.pre_slider, self.pre_lbl = self._day_slider(60)
         self.post_slider, self.post_lbl = self._day_slider(90)
@@ -1070,20 +1131,26 @@ class LandslideDock(QgsDockWidget):
             self.source_combo.addItem(label, value)
         form.addRow("Imagery source", self.source_combo)
 
-        # Cloud filtering is ON by default at 50%: eo:cloud_cover is a whole-scene
-        # metric over a 110 km granule, so it says nothing about your few-km AOI,
-        # but a 50% cap trims the mostly-clouded acquisitions that swamp a long
-        # list while still keeping most of the scenes worth eyeballing. Untick the
-        # box to see every scene, clouds and all, and pick purely by thumbnail.
+        # Cloud filtering is ON by default at 50%, judged on the Cloud column —
+        # the cloud over the AOI (imagery.search_event) — not the tile's
+        # eo:cloud_cover: at low winter sun that calls clear snow cloud and hid
+        # every November 2026 Iliamna scene (2026-11-16). Unticked, the search
+        # also lists the cloudier scenes nearest the event (see _search), so
+        # unticking only ever adds rows.
         self.cloud_filter_check = QCheckBox("Hide scenes cloudier than")
         self.cloud_filter_check.setChecked(True)
         self.cloud_filter_check.setToolTip(
-            "On (default): drop scenes whose WHOLE-SCENE cloud cover exceeds the "
-            "value on the right. That is a scene-wide metric, not your AOI — a "
-            "scene can be 60% cloudy overall and still clear over your point, so "
-            "raise the cap or untick this if the list looks too thin.\n"
-            "Off: NO cloud filtering — every scene in the window is listed, clouds "
-            "and all, so you can see the clouds and pick by eye.\n"
+            "On (default): hide scenes whose cloud OVER YOUR AOI — the Cloud "
+            "column — exceeds the value on the right. The search then reads "
+            "further out in the window until each side has enough dates, so a "
+            "cloudy season makes it slower. The whole-scene cloud cover is not "
+            "used: at low winter sun it counts clear snow as cloud.\n"
+            "Off: the same search, plus the cloudier scenes on the dates nearest "
+            "the event, so you can see the clouds and pick by eye. Unticking only "
+            "adds rows: every clear scene the filter finds stays listed.\n"
+            "Each side lists the 12-24 dates nearest the event (more for a longer "
+            "window), every tile of each; the Log says what else the window held "
+            "and why it isn't listed.\n"
             "Either way this only chooses WHICH scenes are listed: a Run downloads "
             "the scenes as acquired, with the cloud left in. No pixels are masked "
             "out for cloud, so you never get holes in the imagery.")
@@ -1101,7 +1168,6 @@ class LandslideDock(QgsDockWidget):
         cloud_row.addWidget(self.cloud_spin)
         cloud_row.addStretch(1)
         form.addRow("Cloud filter", cloud_row)
-        root.addLayout(form)
 
         # --- which review layers to export ---
         # These are OUTPUT products (renderings), not satellite acquisitions — the
@@ -1111,9 +1177,10 @@ class LandslideDock(QgsDockWidget):
         # The predicted-epicentre point layer
         # is always included. Expanded by default so the choice is visible (a primary
         # control).
-        scenes_box = QgsCollapsibleGroupBox("Layers to export")
-        scenes_box.setSaveCollapsedState(False)
-        scenes_box.setCollapsed(False)
+        # Closed by default (Ethan, 2026-11-11): HDR and dBright are already
+        # ticked, so the box only needs opening to ask for something extra.
+        layers_frame, scenes_box = step_box("options", "Layers to export",
+                                            collapsed=True)
         sbox = QVBoxLayout(scenes_box)
         self.scene_checks = {}
         for key, label, tip in SCENES:
@@ -1122,19 +1189,21 @@ class LandslideDock(QgsDockWidget):
             cb.setToolTip(tip)
             self.scene_checks[key] = cb
             sbox.addWidget(cb)
-        root.addWidget(scenes_box)
 
         # (PlanetScope coverage/quality toggles moved to the PlanetScope tab.)
 
         # --- search (free dry-run) / run / cancel ---
-        btn_row = FlowRow()
+        # One row under the inputs (Ethan, 2026-11-11: Run belongs beside Search,
+        # not below the table).
         self.search_btn = QPushButton("Search / Preview")
         self.search_btn.setToolTip(
             "Free dry-run: list the candidate before/after scenes per source, "
             "nearest the event date first, and show them below with their browse "
             "images. Nothing is downloaded and no order is placed — use it to check "
             "coverage and pick the scenes before a full Run. Scenes over the cloud "
-            "cap are hidden by default; untick the cloud filter to list them too.")
+            "cap are hidden by default; untick the cloud filter to list the cloudier "
+            "ones nearest the event too. The message bar and the Log say what "
+            "each side left out.")
         self.search_btn.clicked.connect(self._search)
         self.map_preview_btn = QPushButton("Preview on map")
         self.map_preview_btn.setToolTip(
@@ -1160,11 +1229,15 @@ class LandslideDock(QgsDockWidget):
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self._cancel)
-        btn_row.addWidget(self.search_btn)
-        btn_row.addWidget(self.map_preview_btn)
-        btn_row.addWidget(self.run_btn)
-        btn_row.addWidget(self.cancel_btn)
-        root.addWidget(btn_row)
+        search_row = FlowRow()
+        search_row.addWidget(self.search_btn)
+        search_row.addWidget(self.map_preview_btn)
+        search_row.addWidget(self.run_btn)
+        search_row.addWidget(self.cancel_btn)
+        form.addRow(search_row)
+        root.addWidget(find_frame)
+        # What the Run writes, directly under the row that starts it.
+        root.addWidget(layers_frame)
 
         # draw each candidate scene's footprint on the map (off by default)
         self.footprint_check = QCheckBox("Show scene footprints on map")
@@ -1177,17 +1250,17 @@ class LandslideDock(QgsDockWidget):
             "several, click in empty table space to show all candidates again. Off "
             "by default; refreshes after each Search / Preview.")
         self.footprint_check.toggled.connect(self._on_footprint_toggle)
-        root.addWidget(self.footprint_check)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)         # indeterminate
         self.progress.hide()
-        root.addWidget(self.progress)
 
-        # --- outputs: candidate scenes (top) + run log (bottom) ---
-        # A draggable splitter so the user can grow whichever pane matters now,
-        # instead of the old fixed 50/50 split that left both cramped.
-        out_split = QSplitter(Qt.Orientation.Vertical)
+        # --- results: candidate scenes, gallery, browse image ---
+        # A plain stack, not a splitter: a splitter keeps a pane's height when the
+        # box inside it collapses, which left the closed gallery and preview as
+        # blank tinted space. Stacked, a closed box is only its title bar.
+        results_frame = tinted("results")
+        out_split = results_frame.layout()
 
         scenes = QWidget()
         scenes_box = QVBoxLayout(scenes)
@@ -1207,7 +1280,8 @@ class LandslideDock(QgsDockWidget):
             "footprint on the map. Double-click a row to preview just that scene.\n\n"
             "Hand-picking works for Sentinel-2 / Landsat; PlanetScope has its own "
             "tab.")
-        scenes_box.addWidget(scenes_lbl)
+        scenes_box.addWidget(bound_height(scenes_lbl))
+        scenes_box.addWidget(self.footprint_check)     # right under the heading
         self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels(
             ["Side", "Date (UTC)", "Gap (d)", "Cloud", "Coverage", "Source", "Scene ID"])
@@ -1221,7 +1295,9 @@ class LandslideDock(QgsDockWidget):
         self.table.itemSelectionChanged.connect(self._preview_selected)
         self.table.itemDoubleClicked.connect(self._preview_row_on_map)
         scenes_box.addWidget(self.table)
-        out_split.addWidget(scenes)
+        out_split.addWidget(scenes, 1)
+        # As tall as the rows the search found (table_fit), not the whole tab.
+        fit_rows(self.table, 160, containers=(scenes, results_frame))
 
         # quicklook gallery: every candidate's browse thumbnail at once (before +
         # after) so you can scan for the cloud-free scene over the AOI in one
@@ -1236,6 +1312,7 @@ class LandslideDock(QgsDockWidget):
         g_layout = QVBoxLayout(gallerybox)
         self.gallery_scroll = QScrollArea()
         self.gallery_scroll.setWidgetResizable(True)
+        self.gallery_scroll.setMinimumHeight(280)    # when open; closed = title bar
         self.gallery_inner = QWidget()
         self.gallery_layout = QVBoxLayout(self.gallery_inner)
         self.gallery_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -1254,32 +1331,204 @@ class LandslideDock(QgsDockWidget):
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview.setWordWrap(True)
         self.preview.setStyleSheet("QLabel { background: palette(base); }")
+        # A fixed viewing height when open. Ignored policy: the pixmap is scaled
+        # TO the label, so its size must not feed back into the layout.
+        self.preview.setMinimumHeight(260)
+        self.preview.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                   QSizePolicy.Policy.Ignored)
         pv_layout.addWidget(self.preview, 1)
         out_split.addWidget(previewbox)
 
-        logbox = QWidget()
+        root.addWidget(self.progress)
+        root.addWidget(self._build_marks_box())
+        root.addWidget(results_frame, 1)
+
+        # --- out of the way: rarely-changed controls, the optional account, log ---
+        root.addWidget(adv_frame)
+        log_frame, logbox = step_box("advanced", "Log")
         log_layout = QVBoxLayout(logbox)
-        log_layout.setContentsMargins(0, 0, 0, 0)
-        log_layout.addWidget(QLabel("Run log"))
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(1000)
+        self.log.setMinimumHeight(80)
         log_layout.addWidget(self.log)
-        out_split.addWidget(logbox)
-
-        # gallery + preview are collapsible and collapsed by default, so give them
-        # no stretch: they sit as thin title bars until expanded (then drag the
-        # handle to size them). The table is the primary signal, so it dominates.
-        out_split.setStretchFactor(0, 5)   # table
-        out_split.setStretchFactor(1, 0)   # gallery (collapsible, sizes on demand)
-        out_split.setStretchFactor(2, 0)   # preview (collapsible, sizes on demand)
-        out_split.setStretchFactor(3, 2)   # log
-        scenes.setMinimumHeight(120)
-        gallerybox.setMinimumHeight(0)     # collapsed to its title bar by default
-        previewbox.setMinimumHeight(0)     # collapsed to its title bar by default
-        logbox.setMinimumHeight(80)
-        root.addWidget(out_split, 1)
+        root.addWidget(log_frame)
+        # Stretch 0: gets the height only once the results box is at its cap,
+        # i.e. when the table already shows every row (table_fit).
+        root.addStretch()
         return w
+
+    # ---------- Mark a spot (drop-down) ----------
+    def _build_marks_box(self):
+        """Typed coordinates -> a mark kept with the project (map_marks.py): a
+        red X for "do not look here", a blue circle for "possible landslide,
+        come back". Closed by default. The entry fields are private attributes
+        on purpose: they are scratch input, not project state — the marks
+        themselves are what is saved."""
+        frame, box = step_box("inputs", "Mark a spot", collapsed=True)
+        form = QFormLayout(box)
+        form.addRow(self.help_toggle.label(
+            "Type or paste a coordinate, or use Pick on map and click the "
+            "spot, then mark it. Marks are saved as map_marks.gpkg in this "
+            "project's folder and stay on the map. Show notes opens the table "
+            "of every mark with its note."))
+        self._mark_lat_edit = QLineEdit()
+        self._mark_lat_edit.setPlaceholderText("e.g. 59.906992  (or paste '59.9070, -149.8233')")
+        self._mark_lon_edit = QLineEdit()
+        self._mark_lon_edit.setPlaceholderText("e.g. -149.823317")
+        coord_paste.link_pair(self._mark_lat_edit, self._mark_lon_edit)
+        form.addRow("Latitude", self._mark_lat_edit)
+        form.addRow("Longitude", self._mark_lon_edit)
+        self._mark_pick_btn = QPushButton("Pick on map")
+        self._mark_pick_btn.setCheckable(True)
+        self._mark_pick_btn.setToolTip(
+            "Click a point on the QGIS map to fill in the latitude and "
+            "longitude above, then add a note and choose ✗ or ○. Click this "
+            "button again (or press Esc) to stop.")
+        self._mark_pick_btn.toggled.connect(self._toggle_mark_pick)
+        notes_btn = QPushButton("Show notes")
+        notes_btn.setToolTip(
+            "Open the Map marks attribute table: every mark with its kind, "
+            "note, coordinates and time added. Select a row and use 'Zoom map "
+            "to selected' to go back to it. You can also click a mark with "
+            "QGIS's Identify tool.")
+        notes_btn.clicked.connect(self._show_mark_notes)
+        pick_row = FlowRow()
+        pick_row.addWidget(self._mark_pick_btn)
+        pick_row.addWidget(notes_btn)
+        form.addRow("", pick_row)
+        self._mark_note_edit = QLineEdit()
+        self._mark_note_edit.setPlaceholderText("optional — why")
+        self._mark_note_edit.setToolTip(
+            "Stored with the mark (the layer's 'note' field), e.g. 'cloud "
+            "shadow, not debris' or 'dark streak on the 8 Aug scene'.")
+        form.addRow("Note", self._mark_note_edit)
+        from . import map_marks
+        not_btn = QPushButton("✗  Don't look here")
+        not_btn.setToolTip(
+            "Add a red X at these coordinates: checked, nothing there.")
+        not_btn.clicked.connect(lambda: self._add_mark(map_marks.NOT_HERE))
+        back_btn = QPushButton("○  Come back here")
+        back_btn.setToolTip(
+            "Add a blue circle at these coordinates: a possible landslide area "
+            "to return to.")
+        back_btn.clicked.connect(lambda: self._add_mark(map_marks.COME_BACK))
+        row = FlowRow()
+        row.addWidget(not_btn)
+        row.addWidget(back_btn)
+        form.addRow(row)
+        self._mark_status = QLabel()
+        self._mark_status.setWordWrap(True)
+        self._mark_status.setVisible(False)
+        form.addRow(self._mark_status)
+        return frame
+
+    def _add_mark(self, kind):
+        from . import map_marks
+        try:
+            lat, lon = map_marks.parse_coords(self._mark_lat_edit.text(),
+                                              self._mark_lon_edit.text())
+            layer = map_marks.add_mark(self.results_dir(), kind, lat, lon,
+                                       self._mark_note_edit.text().strip())
+        except map_marks.MarkError as e:
+            self._mark_status.setStyleSheet(status_css("error"))
+            self._mark_status.setText(_theme.status_text("error", str(e)))
+            self._mark_status.setVisible(True)
+            return
+        label = map_marks.KINDS[kind][0]
+        where = layer.source().split("|")[0]
+        self._mark_status.setStyleSheet(status_css("success"))
+        self._mark_status.setText(_theme.status_text(
+            "success", f"{label}: {lat:.6f}, {lon:.6f} — saved in {where}"))
+        self._mark_status.setVisible(True)
+        self._mark_note_edit.clear()
+        self._append_log(f"Mark added ({label}) at {lat:.6f}, {lon:.6f} -> {where}")
+
+    def _toggle_mark_pick(self, on):
+        """Arm/disarm the click-to-pick tool for the Mark a spot fields. Its
+        own tool, separate from the epicentre picker, so a click here never
+        moves the event location."""
+        if not on:
+            self._end_mark_pick()
+            return
+        if getattr(self, "pick_btn", None) is not None and self.pick_btn.isChecked():
+            self.pick_btn.setChecked(False)      # one picker armed at a time
+        try:
+            tool = QgsMapToolEmitPoint(self.canvas)
+            tool.canvasClicked.connect(self._on_mark_pick)
+            # another map tool chosen in QGIS (pan, identify…) un-arms us
+            tool.deactivated.connect(self._on_mark_pick_deactivated)
+            self._mark_pick_tool = tool
+            self._mark_prev_tool = self.canvas.mapTool()
+            self.canvas.setMapTool(tool)
+            self.iface.messageBar().pushInfo(
+                "Landslide", "Click the spot to mark on the map.")
+        except Exception as e:
+            self._append_log(f"Could not start the map picker: {e}")
+            self._mark_pick_btn.setChecked(False)
+
+    def _on_mark_pick_deactivated(self):
+        if getattr(self, "_mark_pick_tool", None) is None:
+            return                   # we are the ones switching it off
+        self._mark_pick_tool = None
+        self._mark_prev_tool = None
+        try:
+            self._mark_pick_btn.setChecked(False)
+        except RuntimeError:
+            pass
+
+    def _end_mark_pick(self):
+        """Put the previous map tool back, so the canvas is not left armed."""
+        tool = getattr(self, "_mark_pick_tool", None)
+        if tool is None:
+            return
+        self._mark_pick_tool = None
+        prev, self._mark_prev_tool = getattr(self, "_mark_prev_tool", None), None
+        for sig, slot in ((tool.canvasClicked, self._on_mark_pick),
+                          (tool.deactivated, self._on_mark_pick_deactivated)):
+            try:
+                sig.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass
+        try:
+            if prev is not None:
+                self.canvas.setMapTool(prev)
+            else:
+                self.canvas.unsetMapTool(tool)
+        except (AttributeError, RuntimeError):
+            pass
+
+    def _on_mark_pick(self, point, button):
+        """Write a clicked canvas point into the Mark a spot fields."""
+        p = self._wgs84(point, self.canvas.mapSettings().destinationCrs())
+        if p is None:
+            self._warn("Could not convert that map position to latitude/longitude. "
+                       "Check the project's coordinate system.")
+            return
+        self._mark_lat_edit.setText(f"{p.y():.6f}")
+        self._mark_lon_edit.setText(f"{p.x():.6f}")
+        self._mark_pick_btn.setChecked(False)    # one click, one point
+        self._mark_note_edit.setFocus()          # next: type why, then ✗ / ○
+
+    def _show_mark_notes(self):
+        """The Map marks attribute table, where the notes live."""
+        from . import map_marks
+        layer = map_marks.find_layer()
+        if layer is None:
+            path = os.path.join(self.results_dir() or "", map_marks.FILE_NAME)
+            if self.results_dir() and os.path.exists(path):
+                try:     # saved marks not loaded in this project yet
+                    layer = map_marks.ensure_layer(self.results_dir())
+                except map_marks.MarkError as e:
+                    self._warn(str(e))
+                    return
+        if layer is None:
+            self._mark_status.setStyleSheet(status_css("info"))
+            self._mark_status.setText(_theme.status_text(
+                "info", "No marks yet — add one first."))
+            self._mark_status.setVisible(True)
+            return
+        self.iface.showAttributeTable(layer)
 
     # ---------- NASA Earthdata login (drop-down) ----------
     def _build_earthdata_box(self):
@@ -1304,7 +1553,7 @@ class LandslideDock(QgsDockWidget):
         info.setOpenExternalLinks(True)
         info.setWordWrap(True)
         info.setStyleSheet("QLabel { color: palette(mid); }")
-        form.addRow(info)
+        form.addRow(self.help_toggle.adopt(info))     # behind "? Help"
 
         self.ed_user_edit = QLineEdit(
             self.settings.value("landslide/earthdata_user", "", type=str))
@@ -1539,6 +1788,9 @@ class LandslideDock(QgsDockWidget):
         if not on:
             self._end_pick()
             return
+        mark_btn = getattr(self, "_mark_pick_btn", None)
+        if mark_btn is not None and mark_btn.isChecked():
+            mark_btn.setChecked(False)           # one picker armed at a time
         try:
             self._pick_tool = QgsMapToolEmitPoint(self.canvas)
             self._pick_tool.canvasClicked.connect(self._on_map_pick)
@@ -1774,6 +2026,15 @@ class LandslideDock(QgsDockWidget):
             return
         python, script, project, out, args = c
         args = args + ["--search-only"]
+        if not self.cloud_filter_check.isChecked():
+            # Unticked: search as far out as the filter would and list the cloudier
+            # scenes on the nearest dates too, so unticking only ever ADDS rows. It
+            # used to list just the nearest scenes and dropped the clear ones the
+            # filter had found further out (Willow 2026-11-14 at 0.0%, the only clear
+            # post-event view; 2026-11-20 audit). A Run keeps --max-cloud 100.
+            i = args.index("--max-cloud")
+            args[i + 1] = f"{self.cloud_spin.value():.0f}"
+            args.append("--show-cloudy")
         # remember what this search was run under; _run rejects the table once any
         # of these change (so old scenes can't download under a new date/location).
         self._search_sig = self._search_signature()
@@ -1821,15 +2082,33 @@ class LandslideDock(QgsDockWidget):
         has_streamable = bool(self._best_streamable("pre") or self._best_streamable("post"))
         self.map_preview_btn.setEnabled(has_streamable)
         npre, npost = len(result.get("pre", [])), len(result.get("post", []))
+        failed = result.get("failed") or []
+        why = "; ".join(failed)
+        bar = self.iface.messageBar()
+        if failed and not (npre or npost):
+            # The search itself raised (no answer from Planetary Computer, …), so
+            # nothing was searched. "Found 0 scenes" reads as an empty sky and sends
+            # you off loosening filters that were never applied (planet_tab had the
+            # same fix in cd036e5; this tab never read 'failed').
+            self._append_log(f"Search FAILED — no scenes are listed because none "
+                             f"were searched: {why}")
+            bar.pushWarning(
+                "Landslide", f"Search failed, so no scenes are listed ({why}). Your "
+                "filters aren't the cause: press Search again, and if it keeps "
+                "failing check your connection and the Log.")
+            return
+        summary = search_summary(result)
+        if failed:
+            # one source answered, the other didn't (Auto searches both)
+            self._append_log(f"Search FAILED for part of it: {why}")
+            bar.pushWarning("Landslide", f"{summary} Not searched: {why}.")
+        else:
+            bar.pushInfo("Landslide", summary)
         # A quiet fall-back to the SCL/QA lower bound is exactly what looked like
         # "the cloud % is inaccurate", so shout it in the message bar (not just the
-        # log) with the reason and the fix.
+        # log) with the reason and the fix. Pushed last, so it sits on top.
         if ocm_warn:
-            self.iface.messageBar().pushWarning("Landslide — cloud %", ocm_warn)
-        else:
-            self.iface.messageBar().pushInfo(
-                "Landslide", f"Found {npre} pre / {npost} post candidate scenes "
-                             f"(no orders placed).")
+            bar.pushWarning("Landslide — cloud %", ocm_warn)
 
     def _fill_table(self, result):
         pre = result.get("pre", [])
@@ -1908,10 +2187,12 @@ class LandslideDock(QgsDockWidget):
             side_item.setCheckState(Qt.CheckState.Unchecked)
             if c.get("thumb_url"):
                 self.table.item(r, 6).setToolTip(c["thumb_url"])
-            # colour the Cloud number itself: green/amber/red by AOI cloud, grey
-            # when we only have the whole-scene value. Set here (before the
-            # off-point muting below), so a scene that misses the point still
-            # greys out wholesale — its cloud colour is moot there anyway.
+            # colour the Cloud and Coverage numbers themselves, green/amber/red by
+            # the value the cell prints (theme.cloud_color / coverage_color). A
+            # "~" whole-scene cloud value is coloured too — the ~ already says it
+            # is not the AOI number. Set here (before the off-point muting below),
+            # so a scene that misses the point still greys out wholesale — its
+            # colours are moot there anyway.
             cloud_item = self.table.item(r, 3)
             # Grey the number only when it is genuinely untrustworthy: a snow-swamped
             # AOI with a reassuring green/amber reading that came from the SCL/QA
@@ -1920,8 +2201,10 @@ class LandslideDock(QgsDockWidget):
             # number keeps its true green/amber/red colour even when snow-swamped.
             mask_color = (snow_swamped and aoi_cloud <= CLOUD_AMBER_MAX
                           and aoi_method != "ocm")
+            shown_cloud = aoi_cloud if aoi_cloud is not None else scene_cloud
             cloud_item.setForeground(QBrush(
-                CLOUD_UNKNOWN if mask_color else self._cloud_color(aoi_cloud)))
+                CLOUD_UNKNOWN if mask_color else cloud_color(shown_cloud)))
+            self.table.item(r, 4).setForeground(QBrush(coverage_color(cover_frac * 100)))
             if aoi_cloud is not None:
                 tip = (f"Cloud, cirrus & shadow over your AOI: {aoi_cloud:.0f}%.\n"
                        f"Green ≤{CLOUD_GREEN_MAX:.0f}% · amber ≤{CLOUD_AMBER_MAX:.0f}% "
@@ -1954,13 +2237,17 @@ class LandslideDock(QgsDockWidget):
             else:
                 tip = ("AOI cloud unavailable — the footprint may miss your AOI box, "
                        "or the classification read failed, so this is the WHOLE-scene "
-                       "value (shown with a ~).\n")
+                       "value (shown with a ~), coloured on the same scale: "
+                       f"green ≤{CLOUD_GREEN_MAX:.0f}% · amber ≤{CLOUD_AMBER_MAX:.0f}% "
+                       "· red above.\n")
                 tip += (f"Whole scene (eo:cloud_cover): {scene_cloud:.0f}%."
                         if scene_cloud is not None else "No cloud metric reported.")
             cloud_item.setToolTip(tip)
             self.table.item(r, 4).setToolTip(
                 f"Footprint covers {cover}% of the AOI box — how much of the area "
-                f"has pixels, NOT how cloudy it is (that's the Cloud column)."
+                f"has pixels, NOT how cloudy it is (that's the Cloud column).\n"
+                f"Green ≥{COVER_GREEN_MIN:.0f}% · amber ≥{COVER_AMBER_MIN:.0f}% "
+                f"· red below."
                 + ("" if covers_pt else "\n⚠ Does NOT cover the event point itself."))
             if is_top:
                 side_item.setToolTip(
@@ -2025,20 +2312,6 @@ class LandslideDock(QgsDockWidget):
         self.table.horizontalHeader().setStretchLastSection(True)
 
     # ---------- replicate fetch_event's scene selection (for the ★/preview) ----------
-    def _cloud_color(self, pct):
-        """Text colour for the 'Cloud' cell, by cloud over the AOI %.
-
-        green ≤ CLOUD_GREEN_MAX, amber ≤ CLOUD_AMBER_MAX, red above; grey when
-        pct is None (no AOI measurement — the cell shows the whole-scene value
-        with a ~, so it must not read as a confident clear/cloudy signal)."""
-        if pct is None:
-            return CLOUD_UNKNOWN
-        if pct <= CLOUD_GREEN_MAX:
-            return CLOUD_CLEAR
-        if pct <= CLOUD_AMBER_MAX:
-            return CLOUD_SOME
-        return CLOUD_HEAVY
-
     def _rank_like_run(self, cands, cloud_weight, auto_window):
         """Order candidates for the ★ / Preview-on-map: the scene that best covers
         the point AND the AOI, with the least cloud.
@@ -2308,7 +2581,10 @@ class LandslideDock(QgsDockWidget):
             cands = result.get(side, [])
             if not cands:
                 continue
-            self.gallery_layout.addWidget(QLabel(f"<b>{title}</b> ({len(cands)} scenes)"))
+            nd = count_dates(cands)
+            self.gallery_layout.addWidget(QLabel(
+                f"<b>{title}</b> ({len(cands)} scene{'s' if len(cands) != 1 else ''} "
+                f"on {nd} date{'s' if nd != 1 else ''})"))
             host = QWidget()
             grid = QGridLayout(host)
             grid.setContentsMargins(0, 0, 0, 0)
@@ -3132,11 +3408,11 @@ class LandslideDock(QgsDockWidget):
         self._load_layers(result.get("layers", []), result)
 
     # Ramp per change product. All three are signed so that a landslide makes
-    # them NEGATIVE (fusion_core.EVIDENCE_SIGN: dbright -1, dndsi -1; dNDVI is
-    # post-minus-pre, and a scar removes vegetation), so all three show only the
-    # negative side and fade to transparent at 0. The `lo` values are scaled off
-    # fusion_core.DEFAULT_FLOORS — dbright 0.05, dndsi 0.10 — and dNDVI is given
-    # the wider NDVI range a real defoliation covers.
+    # them NEGATIVE (dBright and dNDSI drop over debris; dNDVI is post-minus-pre,
+    # and a scar removes vegetation), so all three show only the negative side
+    # and fade to transparent at 0. The `lo` values are scaled off the change
+    # floors the removed Fusion tab used — dbright 0.05, dndsi 0.10 — and dNDVI
+    # is given the wider NDVI range a real defoliation covers.
     #
     # Distinct hues, not one ramp reused: the three layers are meant to be
     # stacked and compared, and they must stay tellable apart in the legend.
@@ -3313,10 +3589,11 @@ class LandslideDock(QgsDockWidget):
     def teardown(self):
         # hand the canvas back its previous tool: leaving the picker armed after
         # the plugin is unloaded would swallow the user's next click
-        try:
-            self._end_pick()
-        except (AttributeError, RuntimeError):
-            pass
+        for end in ("_end_pick", "_end_mark_pick"):
+            try:
+                getattr(self, end)()
+            except (AttributeError, RuntimeError):
+                pass
         # drop the project-signal connections first: they'd otherwise fire into
         # deleted widgets when the plugin is unloaded/reloaded with QGIS open
         state = getattr(self, "project_state", None)
@@ -3360,7 +3637,5 @@ class LandslideDock(QgsDockWidget):
             self.gegd_tab.teardown()
         if getattr(self, "sar_tab", None) is not None:
             self.sar_tab.teardown()
-        if getattr(self, "fusion_tab", None) is not None:
-            self.fusion_tab.teardown()
         if getattr(self, "viewer3d_tab", None) is not None:
             self.viewer3d_tab.teardown()

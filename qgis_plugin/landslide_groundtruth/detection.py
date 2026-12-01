@@ -16,7 +16,9 @@ having exactly once instead of retyped into four tabs.
     Vol       = 1.3 M m³
     Vol range = 0.9 - 1.7 M m³
 
-The Detection box takes the event ID, origin time and epicentre. It used to
+The Detection box takes the origin time and epicentre; the event ID is the
+origin time itself, YYYYMMDD_HHMM in UTC (event_id_for), since 2026-11-30 —
+before that it was typed, or AK<yyyy>-<mmdd> when left blank. It used to
 take the location error (which set the search radius) and the seismic volume
 (the Volume tab's cross-check) too; both were dropped on 2026-10-30, with the
 cross-check, and each tab now gets its own fixed radius from SEARCH_RADIUS_KM.
@@ -87,6 +89,14 @@ def radius_summary():
     r = SEARCH_RADIUS_KM
     return (f"Sentinel-2 {r['sentinel2']:g} km · PlanetScope {r['planet']:g} km · "
             f"Maxar {r['maxar']:g} km")
+
+
+# ---------------------------------------------------------------- event ID
+
+def event_id_for(origin_utc):
+    """'20260824_1454' for 2026-08-24 14:54:51 UTC: the event's ID, its origin
+    time to the minute. "" without a time."""
+    return origin_utc.strftime("%Y%m%d_%H%M") if origin_utc else ""
 
 
 # ---------------------------------------------------------------- the record

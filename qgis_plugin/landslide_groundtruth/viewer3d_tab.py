@@ -57,6 +57,7 @@ from . import dem_diff
 from . import layer_group as lg
 from .task import PipelineTask
 from .flow_layout import FlowRow
+from .step_box import step_box, tinted
 
 # The terrain settings class we build ourselves (the canvas owns its
 # Qgs3DMapSettings; we mutate that live and only construct the terrain settings).
@@ -186,7 +187,15 @@ class Viewer3DTab(QWidget):
             "Opens as a QGIS 3D dock (drag it onto this tab to dock them together).")
         intro.setWordWrap(True)
         intro.setStyleSheet("QLabel { color: palette(mid); }")
-        root.addWidget(intro)
+        # Work order, each box tinted for its step (theme.STEP_TINTS): event and
+        # terrain (inputs) / draped layers (options) / Open / before-after flip
+        # (results) / Log. Figure details are shown on the Volume tab.
+        help_toggle = self.dock.help_toggle
+        head = QHBoxLayout()
+        head.addStretch(1)
+        head.addWidget(help_toggle.button())
+        root.addLayout(head)
+        root.addWidget(help_toggle.adopt(intro))
 
         if not HAS_3D:
             warn = QLabel(
@@ -197,7 +206,8 @@ class Viewer3DTab(QWidget):
             root.addWidget(warn)
 
         # --- event AOI (own copy; button pulls from the Sentinel tab) ---
-        form = QFormLayout()
+        event_frame, event_box = step_box("inputs", "Event location and time")
+        form = QFormLayout(event_box)
         self.lat_edit = QLineEdit()
         self.lat_edit.setPlaceholderText("e.g. 59.906992  (or paste '59.9070, -149.8233')")
         self.lon_edit = QLineEdit()
@@ -220,14 +230,18 @@ class Viewer3DTab(QWidget):
             pass
         form.addRow("Latitude", self.lat_edit)
         form.addRow("Longitude", self.lon_edit)
+        self.radius_spin.setToolTip(
+            "Half-width of the terrain to fetch around the epicentre. 'Use it in "
+            "every tab' in the Detection box sets this to 15 km.")
+        # Search radius stays in the event box (Ethan, 2026-11-11): it is the AOI.
         form.addRow("Search radius", self.radius_spin)
         form.addRow("Event time (UTC)", self.dt_edit)
-        root.addLayout(form)
 
         # "&&": a single & is a Qt mnemonic marker and renders as "location _date"
         copy_btn = QPushButton("Copy location && date from Sentinel-2 / Landsat tab")
         copy_btn.clicked.connect(self._copy_from_main)
-        root.addWidget(copy_btn)
+        form.addRow(copy_btn)
+        root.addWidget(event_frame)
 
         # --- terrain group -------------------------------------------------
         terr_box = QgsCollapsibleGroupBox("Terrain (DEM)")
@@ -338,7 +352,7 @@ class Viewer3DTab(QWidget):
         self.terrain_label.setWordWrap(True)
         self.terrain_label.setStyleSheet("QLabel { color: palette(mid); }")
         tform.addRow(self.terrain_label)
-        root.addWidget(terr_box)
+        root.addWidget(tinted("inputs", terr_box))
 
         # --- draped layers group ------------------------------------------
         drape_box = QgsCollapsibleGroupBox("Draped layers")
@@ -349,7 +363,7 @@ class Viewer3DTab(QWidget):
             "over hillshade).")
         hint.setWordWrap(True)
         hint.setStyleSheet("QLabel { color: palette(mid); }")
-        dlay.addWidget(hint)
+        dlay.addWidget(help_toggle.adopt(hint))
         self.drape_list = QListWidget()
         self.drape_list.setMinimumHeight(120)
         # (un)ticking a drape layer changes what the Before/After pickers may offer
@@ -358,7 +372,10 @@ class Viewer3DTab(QWidget):
         refresh_btn = QPushButton("Refresh layer list")
         refresh_btn.clicked.connect(self._refresh_drape_list)
         dlay.addWidget(refresh_btn)
-        root.addWidget(drape_box)
+        root.addWidget(tinted("options", drape_box))
+        # the action row goes here, after the layers it opens (built below)
+        action_slot = QVBoxLayout()
+        root.addLayout(action_slot)
 
         # --- before / after flip (live 3D) --------------------------------
         flip_box = QgsCollapsibleGroupBox("Before / after (3D flip)")
@@ -368,7 +385,7 @@ class Viewer3DTab(QWidget):
             "open 3D scene — no rebuild, no camera move. Open the 3D view first.")
         fhint.setWordWrap(True)
         fhint.setStyleSheet("QLabel { color: palette(mid); }")
-        fbl.addWidget(fhint)
+        fbl.addWidget(help_toggle.adopt(fhint))
 
         sel = QFormLayout()
         self.before_combo = QgsCheckableComboBox()
@@ -452,10 +469,13 @@ class Viewer3DTab(QWidget):
         web_row.addWidget(self.web_btn)
         web_row.addWidget(self.index_btn)
         fbl.addWidget(web_row)
-        root.addWidget(flip_box)
+        root.addWidget(tinted("results", flip_box))
 
         # --- figure Details (captions for the exported PNG) ---------------
-        det_box = QgsCollapsibleGroupBox("Figure details (exported PNG)")
+        # Built and owned here — the export reads these fields, and their project
+        # keys stay viewer3d/det_* — but SHOWN on the Volume tab, where the numbers
+        # come from (Ethan, 2026-11-11). VolumeTab places figure_details_frame.
+        det_box = QgsCollapsibleGroupBox("Figure details (3D web viewer / PNG)")
         det_box.setSaveCollapsedState(False)
         det_box.setCollapsed(True)
         dform = QFormLayout(det_box)
@@ -476,11 +496,11 @@ class Viewer3DTab(QWidget):
         self.det_seis_offset = QLineEdit()
         for lbl, w, tip in (
             ("Terrain satellite", self.det_terrain_sat, "auto-filled from the DEM source; editable"),
-            ("Area", self.det_area, "landslide area (Pull from the Volume tab, or type)"),
+            ("Area", self.det_area, "landslide area (Fill button below, or type)"),
             ("Centerline length", self.det_cl_length, "runout horizontal length"),
             ("Vertical drop", self.det_cl_drop, "centerline elevation drop"),
-            ("Volume", self.det_volume, "paste the estimate from the Volume tab"),
-            ("Seismic offset", self.det_seis_offset,
+            ("Volume", self.det_volume, "volume estimate (Fill button below, or type)"),
+            ("Location error", self.det_seis_offset,
              "seismic location → landslide centre (Pull, or filled on export)"),
         ):
             # the placeholder already shows `tip` in the empty field; an
@@ -493,16 +513,20 @@ class Viewer3DTab(QWidget):
             "centroid of the Volume tab's TOTAL outline (the source outline's, "
             "marked '(source area)', when no total is drawn). Filled by the Pull "
             "button, and on export when empty; editable.")
-        self.pull_vol_btn = QPushButton("↻ Pull area / centerline / volume from Volume tab")
+        self.pull_vol_btn = QPushButton("↻ Fill from this slide's measurement")
         self.pull_vol_btn.setToolTip(
             "Copy the latest area, centerline length + vertical drop, and volume "
-            "estimate from the 'Volume from area' tab into the fields above, and "
-            "measure the seismic offset from the Detection box's lat/lon to the "
-            "landslide outline's centre. Run a measurement (and the centerline) "
-            "there first.")
+            "estimate from this tab's measurement into the fields above, and "
+            "measure the location error from the Detection box's lat/lon to the "
+            "landslide outline's centre. Run Measure (and the centerline) first. "
+            "The 3D viewer tab's export writes these onto the web viewer and the "
+            "PNG figure.")
         self.pull_vol_btn.clicked.connect(self._pull_volume_details)
         dform.addRow(self.pull_vol_btn)
-        root.addWidget(det_box)
+        self.figure_details_frame = tinted("options", det_box)
+        root.addWidget(help_toggle.label(
+            "The figure details (area, volume, satellites) that the export "
+            "writes onto the web viewer are on the Volume from area tab."))
 
         # --- actions -------------------------------------------------------
         # FlowRow (not a fixed QHBoxLayout) so the three buttons wrap onto a
@@ -525,18 +549,20 @@ class Viewer3DTab(QWidget):
         btn_row.addWidget(self.open_btn)
         btn_row.addWidget(self.reset_btn)
         btn_row.addWidget(self.close_btn)
-        root.addWidget(btn_row)
+        action_slot.addWidget(btn_row)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.hide()
-        root.addWidget(self.progress)
+        action_slot.addWidget(self.progress)
 
+        log_frame, logbox = step_box("advanced", "Log")
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(2000)
         self.log.setMinimumHeight(90)
-        root.addWidget(self.log, 1)
+        QVBoxLayout(logbox).addWidget(self.log)
+        root.addWidget(log_frame, 1)
 
         if not HAS_3D:
             for w in (self.fetch_btn, self.open_btn, self.reset_btn, self.close_btn,
@@ -1049,10 +1075,8 @@ class Viewer3DTab(QWidget):
         base_out = self.dock.results_dir()     # this project's folder once it's saved
         out_dir = os.path.join(base_out, "viewer3d")
         os.makedirs(out_dir, exist_ok=True)
-        # source in the cache name so ArcticDEM and 3DEP at the same epsg/res don't
-        # clobber each other.
-        src_tag = cand.get("dem_source", "src")
-        out_path = os.path.join(out_dir, f"terrain_{epsg}_{res}m_{src_tag}.tif")
+        out_path = self._terrain_path(out_dir, epsg, res,
+                                      cand.get("dem_source", "src"), lat, lon)
         urls = self._mosaic_urls_for(cand, lat, lon, radius)
         if not urls:
             self._warn("Selected DEM candidate has no data URL.")
@@ -1074,6 +1098,19 @@ class Viewer3DTab(QWidget):
             url=urls, bounds=bounds, epsg=epsg, res=res, out_path=out_path,
             sign=bool(cand.get("needs_signing")))
         QgsApplication.taskManager().addTask(self._warp_task)
+
+    @staticmethod
+    def _terrain_path(out_dir, epsg, res, src_tag, lat, lon):
+        """Where a terrain warp is written: one file per source AND per place.
+
+        The source is in the name so ArcticDEM and 3DEP at the same epsg/res don't
+        clobber each other. The AOI centre is in it because the name used to stop
+        at terrain_<epsg>_<res>m_<src>.tif: any two events in one UTM zone wrote the
+        same file, and an unsaved project (which writes into the SHARED results
+        folder) silently replaced the terrain of every older project still pointing
+        there — Azumi's 3D figure came out black over a DEM ~100 km away."""
+        return os.path.join(
+            out_dir, f"terrain_{epsg}_{res}m_{src_tag}_{lat:.3f}_{lon:.3f}.tif")
 
     @staticmethod
     def _warp_worker(task, url, bounds, epsg, res, out_path, sign=False):
@@ -1424,8 +1461,13 @@ class Viewer3DTab(QWidget):
         proj = QgsProject.instance()
         ba_ids = self._checked_ids(self.before_combo) + \
             self._checked_ids(self.after_combo)
-        extent = self._drape_crop_extent(
-            scene_crs, [proj.mapLayer(i) for i in ba_ids], extent)
+        ba_layers = [proj.mapLayer(i) for i in ba_ids]
+        miss = self._terrain_miss(scene_crs, ba_layers, extent)
+        if miss:                 # still open it: the terrain itself may be wanted
+            self._log(miss)
+            self._warn("The terrain is somewhere else — the imagery won't drape "
+                       "on it. See the log.")
+        extent = self._drape_crop_extent(scene_crs, ba_layers, extent)
         center = extent.center()
         zc = self._dem_mean_z if self._dem_mean_z is not None else 0.0
 
@@ -1969,7 +2011,7 @@ class Viewer3DTab(QWidget):
         # Needs only an outline and the Detection box, not a measurement.
         offset, why = self._fill_seismic_offset()
         if not offset:
-            self._log(f"Seismic offset not measured: {why}")
+            self._log(f"Location error not measured: {why}")
         if not cur:
             self._warn("No Volume-tab result yet — run a measurement in the "
                        "'Volume from area' tab (and compute the centerline) first.")
@@ -2007,7 +2049,7 @@ class Viewer3DTab(QWidget):
             self.det_volume.setText(" · ".join(vols))
         got = [k for k, v in (("area", a), ("length", ln), ("drop", dr),
                               ("volume", vols or None),
-                              ("seismic offset", offset or None)) if v is not None]
+                              ("location error", offset or None)) if v is not None]
         if got:
             self._log("Pulled from Volume tab: " + ", ".join(got) + ".")
         else:
@@ -2016,7 +2058,7 @@ class Viewer3DTab(QWidget):
 
     def _fill_seismic_offset(self):
         """Measure the Detection box's lat/lon to the landslide's centre and put
-        it in the Seismic offset field. (text, "") on success, else ("", why)
+        it in the Location error field. (text, "") on success, else ("", why)
         with the field left as it was."""
         from . import verdict as V
         det = getattr(self.dock, "detection", None)
@@ -2035,13 +2077,13 @@ class Viewer3DTab(QWidget):
             txt += " (source area)"
         self.det_seis_offset.setText(txt)
         what = "total outline" if role == "total" else "source outline (no total drawn)"
-        self._log(f"Seismic offset: {txt} — from {det.lat:.5f}, {det.lon:.5f} to the "
+        self._log(f"Location error: {txt} — from {det.lat:.5f}, {det.lon:.5f} to the "
                   f"{what} centroid at {lat:.5f}, {lon:.5f}.")
         # Far past any search radius means a typo, not a mislocation: Surprise 1
         # (2024-09-20) was saved with longitude +148.45 for a slide at -148.44.
         km = V.haversine_km(det.lat, det.lon, lat, lon)
         if km is not None and km > self.SEISMIC_OFFSET_CHECK_KM:
-            self._warn(f"Seismic offset is {km:,.0f} km — far outside the search "
+            self._warn(f"Location error is {km:,.0f} km — far outside the search "
                        f"radius. Check the Detection box's latitude/longitude "
                        f"({det.lat:g}, {det.lon:g}); a dropped minus sign is the "
                        f"usual cause.")
@@ -2091,6 +2133,14 @@ class Viewer3DTab(QWidget):
         scene_crs, extent = self._scene_crs_and_extent(self._dem_layer)
         if not scene_crs.isValid() or extent.isEmpty():
             self._warn("Could not derive a projected scene CRS/extent from the DEM.")
+            return
+        # Imagery that never touches the DEM renders as bare background, and the
+        # page used to ship that as a finished, all-black figure.
+        miss = self._terrain_miss(scene_crs, before + after, extent)
+        if miss:
+            self._log(miss)
+            self._warn("The terrain is somewhere else — nothing to drape the "
+                       "imagery on. See the log.")
             return
         # Clip the terrain to where the before/after imagery actually HAS pixels —
         # the intersection of their valid-data footprints (two scenes can share a
@@ -2144,7 +2194,7 @@ class Viewer3DTab(QWidget):
 
 
     def _viewer_stem(self):
-        """A filename stem naming the event, e.g. 'AK2026-0204_3d' — falling back
+        """A filename stem naming the event, e.g. '20260204_0848_3d' — falling back
         to the imagery dates, then to the old fixed name."""
         det = getattr(self.dock, "detection", None)
         if det is not None and getattr(det, "event_id", ""):
@@ -2229,11 +2279,11 @@ class Viewer3DTab(QWidget):
         polys, lines, points = self._collect_overlays(scene_crs, extent)
         cfg["polys"], cfg["lines"], cfg["points"] = polys, lines, points
         # extra Details rows for the figure (satellites, area, centerline, volume,
-        # seismic offset). The offset needs no Pull: measured here when empty.
+        # location error). The offset needs no Pull: measured here when empty.
         if not self.det_seis_offset.text().strip():
             offset, why = self._fill_seismic_offset()
             if not offset:
-                self._log(f"Figure has no seismic offset: {why}")
+                self._log(f"Figure has no location error: {why}")
         det = []
         img = self.det_imagery_sat.currentText().strip()
         if img:
@@ -2241,7 +2291,7 @@ class Viewer3DTab(QWidget):
         for lbl, w in (("Terrain", self.det_terrain_sat), ("Area", self.det_area),
                        ("Centerline length", self.det_cl_length),
                        ("Vertical drop", self.det_cl_drop), ("Volume", self.det_volume),
-                       ("Seismic offset", self.det_seis_offset)):
+                       ("Location error", self.det_seis_offset)):
             v = w.text().strip()
             if lbl == "Volume" and v:      # normalize any older ×10⁶ m³ text to Mm³
                 v = v.replace(" ×10⁶ m³", " Mm³").replace("×10⁶ m³", "Mm³")
@@ -2271,9 +2321,18 @@ class Viewer3DTab(QWidget):
             "imagery": self.det_imagery_sat.currentText().strip(),
             "thumb": self._thumb_uri(after_img),
         }
-        # Every scene this project downloaded, for the page's "Export metadata
-        # CSV" button. Read at export time, so the page keeps it offline.
-        csv_cfg = self._scene_csv(before, after)
+        # For imagery_details.txt in the figure ZIPs (index_meta is lifted out of the payload).
+        cfg["event_id"] = cfg["index_meta"]["event"]
+        # Every scene the project used, for the page's "Export metadata CSV"
+        # button. Read at export time, so the page keeps it offline. The figure's
+        # centre picks out this event's SAR in a shared results folder.
+        try:
+            c = QgsCoordinateTransform(scene_crs, QgsCoordinateReferenceSystem("EPSG:4326"),
+                                       QgsProject.instance()).transform(extent.center())
+            where = (c.x(), c.y())
+        except Exception:
+            where = None
+        csv_cfg = self._scene_csv(before, after, where)
         if csv_cfg:
             cfg["scene_csv"] = csv_cfg
         return w3d.build_viewer_html(cfg)
@@ -2311,10 +2370,25 @@ class Viewer3DTab(QWidget):
             return ""
         return self._thumb_uri(img)
 
-    def _scene_csv(self, before, after):
-        """{"name", "csv", "n"}: every downloaded scene as CSV text (see
-        scene_manifest), or None on any failure -- the viewer still exports,
-        just with its CSV button greyed out."""
+    def _csv_event_id(self, event_id):
+        """The event ID the metadata CSV is named for: the loaded Detection's
+        (YYYYMMDD_HHMM, its origin time), else this tab's event time in the same
+        form; "" when neither can be read."""
+        if event_id:
+            return event_id
+        try:
+            return self.dt_edit.dateTime().toString("yyyyMMdd_HHmm")
+        except (AttributeError, RuntimeError):
+            return ""
+
+    def _scene_csv(self, before, after, where=None):
+        """The page's scene tables (see scene_manifest.payload): every scene the
+        project used -- the figure's, every layer's, everything the tabs
+        downloaded, SAR included -- in one CSV for a reader outside this project,
+        named <Event ID>_remote_sensing.csv, and how each source was searched
+        (for imagery_details.txt). where: (lon, lat) of the figure's centre, for
+        an older project's SAR in the shared folder (see _used_files). None on any
+        failure -- the viewer still exports, just with its CSV button greyed out."""
         from . import scene_manifest as sm
         try:
             det = getattr(self.dock, "detection", None)
@@ -2323,39 +2397,133 @@ class Viewer3DTab(QWidget):
             def paths(layers):
                 return [l.source().split("|")[0] for l in layers]
 
-            rows = sm.collect(self.dock.results_dir(), event_id,
-                              viewer={"Before": paths(before), "After": paths(after)},
-                              extra=self._maxar_scene_rows(before, after, event_id))
+            sections = sm.collect(self.dock.results_dir(), event_id,
+                                  viewer={"Before": paths(before), "After": paths(after)},
+                                  maxar=self._maxar_streams(before, after),
+                                  layers=self._used_files(before, after, where))
+            cfg = sm.payload(sections, self._csv_event_id(event_id))
         except Exception as e:
             self._log(f"Metadata CSV skipped ({type(e).__name__}: {e}).")
             return None
-        if rows:
-            tabs = sorted({r["Tab"] for r in rows}, key=sm.TABS.index)
-            self._log(f"Metadata CSV: {len(rows)} downloaded scene(s) "
-                      f"({', '.join(tabs)}).")
+        if cfg["n"]:
+            self._log(f"Metadata CSV: {cfg['n']} scene(s) — {', '.join(cfg['tables'])}.")
         else:
-            self._log("Metadata CSV: no downloaded scenes found in "
-                      f"{self.dock.results_dir()} — the page's CSV button is greyed out.")
-        stem = self._viewer_stem()
-        stem = stem[:-3] if stem.endswith("_3d") else stem
-        return {"name": stem + "_scenes.csv", "csv": sm.to_csv(rows), "n": len(rows)}
+            self._log("Metadata CSV: no layer in this project is a downloaded scene and "
+                      f"{self.dock.results_dir()} holds none — the page's CSV button is "
+                      "greyed out.")
+        return cfg
 
-    def _maxar_scene_rows(self, before, after, event_id):
-        """Maxar strips streamed into this project, as scene_manifest rows.
+    def _used_files(self, before, after, where=None):
+        """Every file the project uses beyond the figure, for the metadata CSV:
+        each layer's own file, plus the SAR an older project left in the SHARED
+        results folder for this event.
 
-        Streams leave no file behind, so each comes from its layer's
-        landslide/gegd_* properties, filled out with the Maxar tab's own table
-        cells (sun, cover, cloud) while its search still lists the strip."""
-        from . import gegd_layers as gl
+        Before results followed the project folder (2026-09-25), the SAR tab wrote
+        into the shared out/interactive/sar beside the figure's Run. That folder
+        holds every event's files, under names with no event or place in them, and
+        a change layer often read a temp copy (the layover fade) or has left the
+        project since. So this event's are the files there that cover `where`
+        (lon, lat: the figure's centre) and whose dates fit the event day."""
+        files = []
+        for lyr in QgsProject.instance().mapLayers().values():
+            try:
+                src = (lyr.source() or "").split("|")[0]
+            except RuntimeError:
+                continue
+            if src and os.path.isabs(src):
+                files.append(src)
+        if where is None:
+            return files
+        day = self._event_day()
+        own = self.dock.results_dir()
+        own = os.path.normcase(os.path.abspath(os.path.join(own, "sar"))) if own else ""
+        shared = set()
+        for lyr in list(before) + list(after):
+            d = os.path.dirname((lyr.source() or "").split("|")[0])
+            if os.path.basename(d) in ("qgis_packages", "planet"):
+                s = os.path.join(os.path.dirname(d), "sar")
+                if os.path.isdir(s) and os.path.normcase(os.path.abspath(s)) != own:
+                    shared.add(s)
+        if day is not None:
+            for s in sorted(shared):
+                files += self._event_sar(s, where, day)
+        return files
+
+    def _event_day(self):
+        """The event's UTC date: the loaded Detection's, else this tab's event time."""
+        from datetime import date
+        det = getattr(self.dock, "detection", None)
+        t = getattr(det, "origin_utc", None) if det is not None else None
+        if t is not None:
+            return t.date()
+        try:
+            return date.fromisoformat(self.dt_edit.dateTime().toString("yyyy-MM-dd"))
+        except (AttributeError, RuntimeError, ValueError):
+            return None
+
+    def _event_sar(self, sdir, where, day, days=120):
+        """The amplitude and change GeoTIFFs in a shared sar/ folder made for this
+        event: a change map whose dates bracket `day` (a multi-temporal one, whose
+        pre scenes are undated, ending within `days` after it), an amplitude scene
+        within `days` of it -- and either covering `where` (lon, lat). The date
+        test reads names only, so few files are opened."""
+        import glob
+        from datetime import date
         from . import scene_manifest as sm
-        shown = {}
-        for label, layers in (("Before", before), ("After", after)):
-            for lyr in layers:
-                fid = gl.get_prop(lyr, "fid")
-                if fid and label not in shown.setdefault(fid, []):
-                    shown[fid].append(label)
-        tab = getattr(self.dock, "gegd_tab", None)
-        rows, seen = [], set()
+        out = []
+        for sub, rx in (("amplitude", sm._SAR_RE), ("change", sm._SAR_CHANGE_RE)):
+            for p in sorted(glob.glob(os.path.join(sdir, sub, "*.tif"))):
+                m = rx.match(os.path.basename(p))
+                if not m:
+                    continue
+                try:
+                    if sub == "amplitude":
+                        ok = (m.group("date") != "undated"
+                              and abs((date.fromisoformat(m.group("date")) - day).days) <= days)
+                    else:
+                        post, pre = date.fromisoformat(m.group("post")), m.group("pre")
+                        ok = post >= day and (date.fromisoformat(pre) <= day if pre
+                                              else (post - day).days <= days)
+                except ValueError:
+                    continue
+                if ok and self._raster_covers(p, where):
+                    out.append(p)
+        return out
+
+    @staticmethod
+    def _raster_covers(path, where):
+        """True if the GeoTIFF's extent holds the (lon, lat) point -- a file in the
+        shared folder may since hold another place under the same name."""
+        from osgeo import gdal
+        try:
+            ds = gdal.Open(path)
+            if ds is None:
+                return False
+            gt, w, h = ds.GetGeoTransform(), ds.RasterXSize, ds.RasterYSize
+            crs = QgsCoordinateReferenceSystem.fromWkt(ds.GetProjection())
+            ds = None
+            if not crs.isValid():
+                return False
+            pt = QgsCoordinateTransform(QgsCoordinateReferenceSystem("EPSG:4326"), crs,
+                                        QgsProject.instance()).transform(
+                QgsPointXY(float(where[0]), float(where[1])))
+        except Exception:
+            return False
+        xs = (gt[0], gt[0] + gt[1] * w + gt[2] * h)
+        ys = (gt[3], gt[3] + gt[4] * w + gt[5] * h)
+        return min(xs) <= pt.x() <= max(xs) and min(ys) <= pt.y() <= max(ys)
+
+    def _maxar_streams(self, before, after):
+        """The Maxar strips streamed into this project, for scene_manifest:
+        [{"fid", "side", "in_figure", "props"}].
+
+        Streams leave no file behind. The manifest finds each strip's full record
+        in the Maxar tab's cached search (gegd/<event>/search.json); `props`, the
+        layer's own landslide/gegd_* values, is the fallback when no cached
+        search lists it."""
+        from . import gegd_layers as gl
+        shown = {gl.get_prop(lyr, "fid") for lyr in list(before) + list(after)} - {""}
+        out, seen = [], set()
         for lyr in QgsProject.instance().mapLayers().values():
             if gl.get_prop(lyr, "kind") != gl.KIND_STREAM:
                 continue
@@ -2363,41 +2531,10 @@ class Viewer3DTab(QWidget):
             if not fid or fid in seen:
                 continue
             seen.add(fid)
-            ona, level = gl.get_prop(lyr, "ona"), gl.get_prop(lyr, "level")
-            try:
-                ona_txt = f"{float(ona):.1f}"
-            except (TypeError, ValueError):
-                ona_txt = "—"
-            if level:
-                ona_txt += f" ({level})"
-            row = {
-                "Event": gl.get_prop(lyr, "event_id") or event_id, "Tab": sm.TAB_MAXAR,
-                "Side": gl.get_prop(lyr, "side"),
-                "Date (UTC)": str(gl.get_prop(lyr, "acq_utc"))[:16].replace("T", " "),
-                "Source": "Maxar", "Sensor": gl.get_prop(lyr, "sensor"),
-                "Off-nadir°": ona_txt, "Scene ID": fid,
-                "In 3D viewer": " + ".join(shown.get(fid, [])),
-                "File": "(streamed: " + lyr.name() + ")",
-            }
-            cells = None
-            if tab is not None and hasattr(tab, "strip_cells"):
-                try:
-                    cells = tab.strip_cells(fid)
-                except Exception:
-                    cells = None
-            if cells:
-                acq = cells.get("acq_utc")
-                if acq is not None:
-                    row["Date (UTC)"] = f"{acq:%Y-%m-%d %H:%M}"
-                row["Side"] = cells.get("side") or row["Side"]
-                row["Gap (d)"] = f"{float(cells.get('gap_days') or 0.0):.1f}"
-                row["Sensor"] = cells.get("Sensor", row["Sensor"])
-                row["Off-nadir°"] = cells.get("Off-nadir°", row["Off-nadir°"])
-                row["Sun°"] = cells.get("Sun°", "")
-                row["Coverage (% AOI)"] = cells.get("AOI cover", "").replace("%", "", 1)
-                row["Strip cloud %"] = cells.get("Strip cloud %", "")
-            rows.append(row)
-        return rows
+            out.append({"fid": fid, "side": gl.get_prop(lyr, "side"), "in_figure": fid in shown,
+                        "props": {k: gl.get_prop(lyr, k) for k in (
+                            "event_id", "acq_utc", "catalog_id")}})
+        return out
 
     def _web_out_dir(self):
         base_out = self.dock.results_dir()     # this project's folder once it's saved
@@ -2696,6 +2833,37 @@ class Viewer3DTab(QWidget):
             except Exception:
                 return None
         return rect
+
+    def _terrain_miss(self, scene_crs, layers, dem_extent):
+        """Why the ticked imagery cannot drape on this terrain, or "" if it can.
+
+        Only when the imagery's whole file footprint misses the DEM — then every
+        texture is guaranteed to render as bare background. The usual cause is a
+        terrain file that now holds another place: before terrain names carried
+        the AOI, another event's fetch could overwrite it (see _terrain_path)."""
+        img = self._imagery_extent(scene_crs, [l for l in layers if l is not None])
+        if img is None or img.isEmpty() or img.intersects(dem_extent):
+            return ""
+        to_ll = QgsCoordinateTransform(
+            scene_crs, QgsCoordinateReferenceSystem("EPSG:4326"), QgsProject.instance())
+
+        def where(pt):
+            try:
+                p = to_ll.transform(pt)
+                return f"{p.y():.3f}, {p.x():.3f}"
+            except Exception:
+                return "?"
+        # scene_crs is projected (UTM), so this is metres
+        dc, ic = dem_extent.center(), img.center()
+        km = math.hypot(ic.x() - dc.x(), ic.y() - dc.y()) / 1000.0
+        dem = self._dem_layer
+        name = (f"{dem.name()} ({os.path.basename(dem.source())})"
+                if dem is not None else "The terrain")
+        return (f"Terrain does not overlap the ticked Before/After imagery: "
+                f"{name} is centred at {where(dc)}, ~{km:.0f} km from the imagery "
+                f"at {where(ic)}. That file now holds another place — most likely "
+                f"another event's terrain fetch overwrote it. Fetch terrain again "
+                f"(Terrain section), then retry.")
 
     def _drape_crop_extent(self, scene_crs, layers, dem_extent):
         """Extent to clip the 3D scene to: the INTERSECTION of the drape layers'

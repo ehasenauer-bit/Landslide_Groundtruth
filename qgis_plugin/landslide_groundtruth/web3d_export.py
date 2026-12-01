@@ -415,25 +415,25 @@ _VIEWER_JS = r'''
   try { CFG = JSON.parse(document.getElementById("cfg").textContent); }
   catch (ex) { return fail("Could not read scene data: " + ex); }
 
-  // ---------- metadata CSV: every scene the project downloaded ----------
-  // CFG.scene_csv is built by the plugin at export time (scene_manifest.py):
-  // one row per downloaded scene under the imagery tabs' table headings. Wired
+  // ---------- metadata CSV: the figure's scenes, plus every SAR scene ----------
+  // CFG.scene_csv is built by the plugin at export time (scene_manifest.py): one
+  // CSV, <event ID>_remote_sensing.csv, six columns, rows grouped by mission. Wired
   // before WebGL starts, so the table still saves where the 3D view cannot run.
   (function () {
     var b = document.getElementById("csvBtn"), S = CFG.scene_csv;
-    if (!S || !S.n) {
+    if (!S || !S.n || !S.csv) {
       b.disabled = true;
-      b.title = S ? "No downloaded scenes were found in the project folder when this viewer was exported."
+      b.title = S ? "None of the figure's layers was a downloaded scene, and the project had no SAR, when this viewer was exported."
                   : "This viewer was exported without a scene list.";
       return;
     }
-    b.title = S.n + " downloaded scene" + (S.n === 1 ? "" : "s") +
-              ": Side, Date, Gap, Cloud, Coverage, Source, Radar, Orbit, Track, Sensor, ... Scene ID";
+    b.title = S.n + " scene" + (S.n === 1 ? "" : "s") + " (" + S.tables.join(", ") +
+              "): event, before / after, acquisition time, scene ID, archive, dataset";
     b.onclick = function () {
-      // The BOM is for Excel, which otherwise reads this UTF-8 (° ❄ —) as Latin-1.
+      // The BOM is for Excel, which otherwise reads this UTF-8 as Latin-1.
       var blob = new Blob(["\ufeff" + S.csv], {type: "text/csv;charset=utf-8"});
       var a = document.createElement("a");
-      a.href = URL.createObjectURL(blob); a.download = S.name || "scenes.csv";
+      a.href = URL.createObjectURL(blob); a.download = S.name || "remote_sensing.csv";
       document.body.appendChild(a); a.click();
       setTimeout(function () { document.body.removeChild(a); URL.revokeObjectURL(a.href); }, 1500);
     };
@@ -636,10 +636,17 @@ _VIEWER_JS = r'''
       color: color, alpha: (alpha == null ? 1 : alpha), noDepth: !!noDepth,
       layer: layer });
   }
-  // planar area of a flat tri list ([p0,p1,p2, ...]) -- used only to order fills
-  function trisArea(t){ var s=0; for (var i=0;i+2<t.length;i+=3){
-    var p=t[i],q=t[i+1],r=t[i+2];
-    s+=Math.abs((q[0]-p[0])*(r[1]-p[1])-(r[0]-p[0])*(q[1]-p[1]))*0.5; } return s; }
+  // Line weights, in px at the figure's panel height (figPanelSize().pxH, the
+  // 2x-supersampled slide cell), scaled to whatever is rendering -- live view,
+  // figure panel, orbit GIF -- so a line reads the same weight in all of them.
+  // WebGL draws lines 1 px wide whatever lineWidth says, so renderScene builds
+  // the weight by redrawing at a disc of screen-space offsets (lineDisc).
+  // outline: every polygon ring; line: centerlines; casing: the white halo a
+  // line gets beyond its core.
+  var LINE_W = { outline: 2.6, line: 1.95, casing: 1.3 };
+  // planar area of a ring ([[x,y], ...]) -- used only to order fills + outlines
+  function ringArea(r){ var s=0; for (var i=0;i<r.length;i++){
+    var u=r[i], v=r[(i+1)%r.length]; s+=u[0]*v[1]-v[0]*u[1]; } return Math.abs(s)/2; }
   (CFG.polys || []).forEach(function (P) {
     // mirror the QGIS symbol: fill colour + outline colour are independent, and an
     // outline-only symbol (fill===false) draws just the ring — no translucent fill.
@@ -650,20 +657,39 @@ _VIEWER_JS = r'''
     var fa = (P.fill_alpha != null) ? P.fill_alpha : 0.55;
     regLayer(P.name, hasFill ? fc : lc);               // legend swatch = what's drawn
     (P.rings || []).forEach(function (R) {
-      var tris = R.tris || [], out = R.outline || [];
+      var tris = R.tris || [], out = R.outline || [], area = ringArea(out);
       if (hasFill && tris.length >= 3) {
         op(drape(tris, 1.0), tris.length, gl.TRIANGLES, fc, fa, true, P.name);
-        overlays[overlays.length-1].fillArea = trisArea(tris);   // for draw ordering
+        overlays[overlays.length-1].area = area;   // for draw ordering
       }
-      if (hasLine && out.length >= 2) op(drape(out, 1.4), out.length, gl.LINE_LOOP, lc, 1.0, false, P.name);
+      if (hasLine && out.length >= 2) {
+        op(drape(out, 1.4), out.length, gl.LINE_LOOP, lc, 1.0, false, P.name);
+        overlays[overlays.length-1].area = area;
+        overlays[overlays.length-1].weight = LINE_W.outline;
+      }
     });
   });
+  // A line is draped at ~half the mesh spacing, not just at its own vertices:
+  // a centerline's few, long straight segments cut under convex terrain between
+  // vertices and the depth test hid whole stretches of the runout. Collinear
+  // points only, so landslideMetrics (which reads CFG.lines) is unchanged.
+  function densifyPath(pa, step) {
+    var out = [pa[0]];
+    for (var i = 1; i < pa.length; i++) {
+      var a = pa[i-1], b = pa[i];
+      var n = Math.max(1, Math.ceil(Math.hypot(b[0]-a[0], b[1]-a[1]) / step));
+      for (var k = 1; k <= n; k++) out.push([a[0] + (b[0]-a[0])*k/n, a[1] + (b[1]-a[1])*k/n]);
+    }
+    return out;
+  }
   (CFG.lines || []).forEach(function (L) {
     var c = L.color || [90, 190, 255]; regLayer(L.name, c);
     (L.paths || []).forEach(function (path) {
       if (path.length >= 2) {
-        op(drape(path, 1.4), path.length, gl.LINE_STRIP, c, 1.0, false, L.name);
+        var dp = densifyPath(path, 0.5*Math.min(dx, dy));
+        op(drape(dp, 1.4), dp.length, gl.LINE_STRIP, c, 1.0, false, L.name);
         overlays[overlays.length-1].casing = true;   // white halo -> readable on any terrain
+        overlays[overlays.length-1].weight = LINE_W.line;
       }
     });
   });
@@ -692,15 +718,25 @@ _VIEWER_JS = r'''
     op(marks, coords.length, gl.POINTS, c, 1.0, false, PT.name);
   });
 
-  // Draw translucent fills largest-first, so a small polygon nested inside a bigger
-  // one (e.g. the source zone within the total area) lands ON TOP and stays visible
-  // instead of being buried under the larger fill. Outlines / lines / points follow.
-  overlays.sort(function (a, b) {
-    var ka = (a.mode === gl.TRIANGLES && a.noDepth) ? 0 : 1;
-    var kb = (b.mode === gl.TRIANGLES && b.noDepth) ? 0 : 1;
+  // Paint order, bottom to top (drawMapOverlays uses the same):
+  //   polygon fills, largest first -- a source zone nested in the total area
+  //     stays visible instead of being buried under the bigger fill;
+  //   lines -- the centerline, so it runs UNDER the outlines;
+  //   polygon outlines, largest first -- total area, then source area on top;
+  //   point markers.
+  // Overlays write no depth (see draw), so this order -- not a near-tie in depth
+  // between two draped lines -- decides which overlay crosses over which, while
+  // the terrain still hides anything behind a ridge.
+  function paintRank(o) {
+    if (o.mode === gl.TRIANGLES && o.noDepth) return 0;
+    if (o.mode === gl.LINE_STRIP) return 1;
+    if (o.mode === gl.LINE_LOOP) return 2;
+    return 3;
+  }
+  overlays.sort(function (a, b) {          // stable: ties keep insertion order
+    var ka = paintRank(a), kb = paintRank(b);
     if (ka !== kb) return ka - kb;
-    if (ka === 0) return (b.fillArea || 0) - (a.fillArea || 0);
-    return 0;
+    return (b.area || 0) - (a.area || 0);
   });
 
   (function buildLayersPanel() {
@@ -892,6 +928,17 @@ _VIEWER_JS = r'''
   gl.clearColor(0.043, 0.055, 0.075, 1);
   var scheduled = false, lastMVP = null;
 
+  // Redraw the bound overlay at a disc of screen-space offsets of radius R px
+  // (rings ~0.65 px apart, 16 directions each): a solid line ~2R px wide.
+  function lineDisc(o, R) {
+    var nr = Math.ceil(R/0.65), W = Math.max(1, canvas.width), H = Math.max(1, canvas.height);
+    for (var k = 1; k <= nr; k++) for (var t = 0; t < 16; t++) {
+      var r = R*k/nr, a = t*Math.PI/8;
+      gl.uniform2f(oOffset, 2*r*Math.cos(a)/W, 2*r*Math.sin(a)/H);
+      gl.drawArrays(o.mode, 0, o.n);
+    }
+    gl.uniform2f(oOffset, 0, 0);
+  }
   // synchronous GL render (also used per-panel by the figure export); returns mvp
   function renderScene(skipResize) {
     if (!skipResize) resize();
@@ -921,37 +968,37 @@ _VIEWER_JS = r'''
       gl.uniformMatrix4fv(oMVP, false, new Float32Array(mvp));
       gl.uniform1f(oPtSize, Math.max(9, Math.min(20, canvas.height/50)));
       gl.uniform2f(oOffset, 0, 0);
+      // depth-tested against the terrain but never written: overlays stack in the
+      // paint order set where `overlays` is sorted (centerline under the outlines)
+      gl.depthMask(false);
       for (var oi=0; oi<overlays.length; oi++) {
         var o = overlays[oi], c = o.color;
         if (o.layer && !vis[o.layer]) continue;
         if (o.noDepth) {
           gl.enable(gl.BLEND);
           gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-          gl.depthMask(false);
         }
         gl.uniform1f(oPoint, o.mode === gl.POINTS ? 1.0 : 0.0);
         gl.bindBuffer(gl.ARRAY_BUFFER, o.buf);
         gl.enableVertexAttribArray(oPos);
         gl.vertexAttribPointer(oPos, 3, gl.FLOAT, false, 0, 0);
-        if (o.casing) {
-          // white halo: redraw the line at 8 screen-space offsets (~1.2px) without
-          // writing depth, so the dark core keeps its colour but stays legible over
-          // bright OR shadowed terrain (a thin cased-line edge, not a fat white line).
-          var ox = 2.4/Math.max(1,canvas.width), oy = 2.4/Math.max(1,canvas.height);
-          var DIRS = [[1,0],[-1,0],[0,1],[0,-1],[0.7,0.7],[-0.7,0.7],[0.7,-0.7],[-0.7,-0.7]];
-          gl.depthMask(false);
-          gl.uniform4f(oColor, 1, 1, 1, 1);
-          for (var di=0; di<DIRS.length; di++) {
-            gl.uniform2f(oOffset, DIRS[di][0]*ox, DIRS[di][1]*oy);
-            gl.drawArrays(o.mode, 0, o.n);
+        if (o.weight) {
+          // LINE_W: o.weight px at the figure's panel height, scaled to this render.
+          // A cased line gets its white halo first, so the dark core keeps its
+          // colour but stays legible over bright OR shadowed terrain.
+          var sc = canvas.height / figPanelSize().pxH, R = Math.max(1.0, o.weight*sc);
+          if (o.casing) {
+            gl.uniform4f(oColor, 1, 1, 1, 1);
+            lineDisc(o, R + Math.max(0.6, LINE_W.casing*sc));
           }
-          gl.uniform2f(oOffset, 0, 0);
-          if (!o.noDepth) gl.depthMask(true);
+          gl.uniform4f(oColor, c[0]/255, c[1]/255, c[2]/255, o.alpha);
+          lineDisc(o, R);
         }
         gl.uniform4f(oColor, c[0]/255, c[1]/255, c[2]/255, o.alpha);
         gl.drawArrays(o.mode, 0, o.n);
-        if (o.noDepth) { gl.depthMask(true); gl.disable(gl.BLEND); }
+        if (o.noDepth) gl.disable(gl.BLEND);
       }
+      gl.depthMask(true);
       gl.useProgram(prog);
     }
     return mvp;
@@ -1088,8 +1135,8 @@ _VIEWER_JS = r'''
   }
   // Frame the data box for the current az/el as LARGE as possible without clipping
   // ANYTHING: fit the projected box corners into an INNER rect that reserves margin
-  // for the axis labels (left = elevation, bottom = distance) and the N arrow (top-
-  // right), then pan the box onto that rect's centre. m = margin fractions {L,R,T,B};
+  // for the axis labels (left = elevation, bottom = distance), then pan the box
+  // onto that rect's centre. m = margin fractions {L,R,T,B};
   // default ~symmetric (the live view draws no labels). The export passes larger
   // left/bottom margins so nothing runs off the panel.
   function fitView(m) {
@@ -1308,37 +1355,6 @@ _VIEWER_JS = r'''
                  [Zc[0]?bb.x1:bb.x0, Zc[1]?bb.y1:bb.y0, zData], corner(Zc[0],Zc[1],1),
                  zmin, zCapTop(), "Elevation (m)", fs, bc, {scale:1,dec:0,unit:"m"}, 5);
   }
-  // The compass's square footprint, measured in from the corner it sits in.
-  function northFootprint(W) { return 2*(1.6*Math.max(16, W/42)+6); }
-  // box: the rect the compass pins itself to the top-right corner of -- the
-  // figure's crop (see exportFigure), or the whole panel.
-  function drawNorth(ctx, mvp, W, H, box) {
-    var p0 = project(mvp, [0,0,0], W, H), p1 = project(mvp, [0, meshSpan()*0.15, 0], W, H);
-    if (!p0 || !p1) return;
-    box = box || {x0:0, y0:0, x1:W, y1:H};
-    var ang = Math.atan2(p1[1]-p0[1], p1[0]-p0[0]);
-    // inset by the arrow+label reach (~1.6R) so the "N" never clips the panel edge,
-    // whatever compass direction north points.
-    var R = Math.max(16, W/42), pad = 1.6*R+6, cx = box.x1-pad, cy = box.y0+pad, L = R*0.85;
-    ctx.save();
-    ctx.lineWidth = Math.max(2, W/650);
-    ctx.strokeStyle = "rgba(255,255,255,0.35)";
-    ctx.beginPath(); ctx.arc(cx, cy, R, 0, 2*Math.PI); ctx.stroke();
-    var tx=cx+Math.cos(ang)*L, ty=cy+Math.sin(ang)*L;
-    var bx=cx-Math.cos(ang)*L*0.6, by=cy-Math.sin(ang)*L*0.6;
-    ctx.strokeStyle="rgba(240,244,250,0.95)";
-    ctx.beginPath(); ctx.moveTo(bx,by); ctx.lineTo(tx,ty); ctx.stroke();
-    var ah=L*0.4;
-    ctx.fillStyle="rgba(240,244,250,0.95)";
-    ctx.beginPath(); ctx.moveTo(tx,ty);
-    ctx.lineTo(tx-Math.cos(ang-0.42)*ah, ty-Math.sin(ang-0.42)*ah);
-    ctx.lineTo(tx-Math.cos(ang+0.42)*ah, ty-Math.sin(ang+0.42)*ah);
-    ctx.closePath(); ctx.fill();
-    ctx.fillStyle="#fff"; ctx.font="bold "+Math.round(R*0.7)+"px sans-serif";
-    ctx.textAlign="center"; ctx.textBaseline="middle";
-    ctx.fillText("N", cx+Math.cos(ang)*(R+ah*0.5), cy+Math.sin(ang)*(R+ah*0.5));
-    ctx.restore();
-  }
   function meshSpan(){ return Math.max(+CFG.width_m, +CFG.height_m); }
   function drawPeakLabels(ctx, mvp, W, H) {
     ctx.save(); ctx.font = "bold "+Math.max(11, Math.round(W/95))+"px sans-serif";
@@ -1389,13 +1405,13 @@ _VIEWER_JS = r'''
     var tw=0; lines.forEach(function(l){ tw=Math.max(tw, ctx.measureText(l[0]).width); });
     ctx.restore();
     var padX=fs*0.7, padY=fs*0.55, lineH=fs*1.5, bw=tw+padX*2, bh=lines.length*lineH+padY*2;
-    // place opposite the scar, at the top; the right slot sits below the N compass
+    // place opposite the scar, in a top corner
     if (onLeft == null) {
       var midX=((pc?pc[0]:pe[0])+(pe?pe[0]:pc[0]))/2;
       onLeft = midX > (box.x0+box.x1)/2;
     }
     var inset=Math.round(H*0.02);
-    var dy=onLeft ? inset : northFootprint(W)+Math.round(H*0.012);
+    var dy=inset;
     return { pc:pc, pe:pe, lines:lines, fs:fs, padX:padX, padY:padY, lineH:lineH,
              bw:bw, bh:bh, onLeft:onLeft, inset:inset, dy:dy,
              bx:onLeft ? box.x0+inset : box.x1-inset-bw, by:box.y0+dy };
@@ -1517,15 +1533,84 @@ _VIEWER_JS = r'''
   // burn the panel caption (e.g. "BEFORE · 2026-08-01") into a standalone slide so each
   // individual PNG in the bundle is labelled with the imagery date, not just the montage.
   function labelledPanel(s){
-    var iw=s.img.width, ih=s.img.height, bar=Math.max(30, Math.round(ih*0.06));
+    var pw=s.img.width, ih=s.img.height, bar=Math.max(30, Math.round(ih*0.06));
+    var key=s.ov ? panelKey(s.img) : null;
+    var iw=pw + (key ? key.extraW : 0);
     var c=document.createElement("canvas"); c.width=iw; c.height=ih+bar;
     var g=c.getContext("2d");
     g.fillStyle="#0b0e13"; g.fillRect(0,0,c.width,c.height);
     g.drawImage(s.img,0,0);
+    if (key) drawKey(g, key);
     g.fillStyle="#e6ecf6"; g.textAlign="center"; g.textBaseline="middle";
     g.font="600 "+Math.round(bar*0.5)+"px sans-serif";
-    g.fillText(s.cap||"", iw/2, ih+bar*0.5);
+    g.fillText(s.cap||"", pw/2, ih+bar*0.5);
     return c;
+  }
+  // The standalone "AFTER + overlays" PNG in the ZIP carries its own key (the
+  // slide has the Details block's legend instead): it travels alone, and colour
+  // is the only thing saying which outline is which. Short names, only here.
+  function keyName(name) {
+    if (/cent(er|re) ?lines?/i.test(name)) return "Centerline";
+    return String(name).replace(/\s*\(best\)\s*$/i, "");
+  }
+  function keyGeom() {
+    var rows = layerMeta.filter(function (mm) { return vis[mm.name] !== false; });
+    if (!rows.length) return null;
+    var fs = Math.max(12, Math.round(figPanelSize().pxW/85));   // = the callout's
+    var tfs = Math.round(fs*1.1), sw = Math.round(fs*0.95), gap = Math.round(fs*0.55);
+    var g = document.createElement("canvas").getContext("2d");
+    g.font = "600 "+tfs+"px sans-serif";
+    var tw = g.measureText("Key").width;
+    g.font = fs+"px sans-serif";
+    rows.forEach(function (mm) { tw = Math.max(tw, sw + gap + g.measureText(keyName(mm.name)).width); });
+    var padX = fs*0.7, padY = fs*0.6, lineH = fs*1.5, titleH = tfs*1.6;
+    return { rows: rows, fs: fs, tfs: tfs, sw: sw, gap: gap, padX: padX, padY: padY,
+             lineH: lineH, titleH: titleH,
+             bw: Math.ceil(tw + 2*padX), bh: Math.ceil(titleH + rows.length*lineH + 2*padY) };
+  }
+  // Where the key goes on panel image img: the first corner (top-right, top-left,
+  // bottom-right, bottom-left) with no ink under it or within a small gap; when
+  // every corner is taken (a map panel is imagery edge to edge), a column added
+  // on the right. Returns the key geometry plus x, y and extraW, or null.
+  function panelKey(img) {
+    var K = keyGeom(); if (!K) return null;
+    var W = img.width, H = img.height, inset = Math.round(H*0.02), gap = Math.round(H*0.012);
+    var E = inkExtents([img]);
+    var spots = [["right", "top"], ["left", "top"], ["right", "bottom"], ["left", "bottom"]];
+    for (var i = 0; i < spots.length; i++) {
+      var left = spots[i][0] === "left", top = spots[i][1] === "top";
+      var x0 = left ? inset : W - inset - K.bw, y0 = top ? inset : H - inset - K.bh;
+      if (x0 < 0 || y0 < 0) continue;
+      var ya = top ? 0 : Math.max(0, y0 - gap), yb = top ? Math.min(H-1, y0 + K.bh + gap) : H-1;
+      var free = true;
+      for (var y = ya; y <= yb && free; y++)
+        free = left ? (E.lo[y] > x0 + K.bw + gap) : (E.hi[y] < x0 - gap);
+      if (free) { K.x = x0; K.y = y0; K.extraW = 0; return K; }
+    }
+    K.x = W + inset; K.y = inset; K.extraW = K.bw + 2*inset;
+    return K;
+  }
+  function drawKey(g, K) {
+    g.save();
+    g.fillStyle = "rgba(11,14,19,0.86)"; g.strokeStyle = "rgba(150,185,215,0.55)";
+    g.lineWidth = Math.max(1, K.fs/18);
+    g.beginPath(); g.rect(K.x, K.y, K.bw, K.bh); g.fill(); g.stroke();
+    var x = K.x + K.padX, y = K.y + K.padY;
+    g.textAlign = "left"; g.textBaseline = "middle";
+    g.fillStyle = "#aeb9cc"; g.font = "600 "+K.tfs+"px sans-serif";
+    g.fillText("Key", x, y + K.titleH*0.45);
+    y += K.titleH;
+    g.font = K.fs+"px sans-serif";
+    K.rows.forEach(function (mm) {
+      var cy = y + K.lineH/2;
+      g.fillStyle = "rgb("+mm.color[0]+","+mm.color[1]+","+mm.color[2]+")";
+      g.fillRect(x, cy - K.sw/2, K.sw, K.sw);
+      g.strokeStyle = "rgba(255,255,255,0.45)"; g.lineWidth = 1;   // a near-black
+      g.strokeRect(x+0.5, cy - K.sw/2 + 0.5, K.sw-1, K.sw-1);      // swatch vanishes
+      g.fillStyle = "#e6ecf6"; g.fillText(keyName(mm.name), x + K.sw + K.gap, cy);
+      y += K.lineH;
+    });
+    g.restore();
   }
   function buildBundle(fig, shots, status, done, opts){
     opts = opts || {};
@@ -1538,6 +1623,7 @@ _VIEWER_JS = r'''
         var orb=renderOrbitFrames(24, 480, 270);
         files.push({name:"orbit.gif", data:gifEncode(orb.frames, orb.w, orb.h, 16)});   // 16cs/frame = half speed
       }
+      files.push({name:"imagery_details.txt", data:new TextEncoder().encode(detailsText())});
       var blob=new Blob([zipStore(files)], {type:"application/zip"});
       var a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download=zipName;
       document.body.appendChild(a); a.click();
@@ -1846,8 +1932,10 @@ _VIEWER_JS = r'''
       for (var i=0;i<pts.length;i++) { var q = mapPx(L, pts[i][0], pts[i][1]);
         if (i) ctx.lineTo(q[0], q[1]); else ctx.moveTo(q[0], q[1]); }
     }
-    // fills largest-first, matching the 3D draw order, so a nested source zone
-    // stays visible on top of the total-area polygon instead of under it
+    // Paint order, bottom to top -- the same as the 3D view (see paintRank):
+    // fills largest-first, so a nested source zone stays visible on top of the
+    // total-area polygon; then lines, so the centerline runs UNDER the outlines;
+    // then outlines largest-first (total area, source area on top); then points.
     var rings = [];
     (CFG.polys || []).forEach(function (P) {
       if (P.name && !vis[P.name]) return;
@@ -1864,15 +1952,9 @@ _VIEWER_JS = r'''
     });
     rings.sort(function (a, b) { return b.area - a.area; });
     rings.forEach(function (F) {
+      if (!F.hasFill) return;
       trace(F.out); ctx.closePath();
-      if (F.hasFill) {
-        ctx.fillStyle = "rgba("+F.fc[0]+","+F.fc[1]+","+F.fc[2]+","+F.fa+")"; ctx.fill();
-      }
-      if (F.hasLine) {
-        ctx.strokeStyle = "rgba(0,0,0,0.55)"; ctx.lineWidth = lwB*2.4; ctx.stroke();
-        ctx.strokeStyle = "rgb("+F.lc[0]+","+F.lc[1]+","+F.lc[2]+")";
-        ctx.lineWidth = lwB*1.3; ctx.stroke();
-      }
+      ctx.fillStyle = "rgba("+F.fc[0]+","+F.fc[1]+","+F.fc[2]+","+F.fa+")"; ctx.fill();
     });
     (CFG.lines || []).forEach(function (LN) {          // centerline etc: white casing
       if (LN.name && !vis[LN.name]) return;
@@ -1884,6 +1966,14 @@ _VIEWER_JS = r'''
         ctx.strokeStyle = "rgba(255,255,255,0.85)"; ctx.lineWidth = lwB*3.0; ctx.stroke();
         ctx.strokeStyle = "rgb("+c[0]+","+c[1]+","+c[2]+")"; ctx.lineWidth = lwB*1.6; ctx.stroke();
       });
+    });
+    rings.forEach(function (F) {
+      if (!F.hasLine) return;
+      trace(F.out); ctx.closePath();
+      ctx.lineCap = "butt"; ctx.lineJoin = "miter";
+      ctx.strokeStyle = "rgba(0,0,0,0.55)"; ctx.lineWidth = lwB*2.4; ctx.stroke();
+      ctx.strokeStyle = "rgb("+F.lc[0]+","+F.lc[1]+","+F.lc[2]+")";
+      ctx.lineWidth = lwB*1.3; ctx.stroke();
     });
     var fsP = Math.max(11, Math.round(L.iw/58));
     (CFG.points || []).forEach(function (PT) {          // crown/tip/epicentre markers
@@ -1959,7 +2049,7 @@ _VIEWER_JS = r'''
              x1: Math.min(E.W, x1+1+pad), y1: Math.min(E.H, y1+1+pad) };
   }
   // Room for furniture pinned to a top corner of the crop instead of to the
-  // terrain (the compass, the metrics callout): w px in from that side, h tall,
+  // terrain (the metrics callout): w px in from that side, h tall,
   // dy below the crop's top. If anything drawn in those rows would sit under
   // it, widen the crop sideways until it clears by gap -- the crop only ever
   // grows, so nothing that was drawn is cut.
@@ -1995,7 +2085,7 @@ _VIEWER_JS = r'''
       { cap: "BEFORE" + (CFG.before_date ? " · " + CFG.before_date : ""), side:0, ov:false },
       { cap: "AFTER" + (CFG.after_date ? " · " + CFG.after_date : ""), side:1, ov:false },
       { cap: "AFTER + overlays" + (CFG.after_date ? " · " + CFG.after_date : ""), side:1, ov:true }
-    ].map(function (pn) { return { img: mapPanel(pn.side, pn.ov, pxW, pxH), cap: pn.cap }; });
+    ].map(function (pn) { return { img: mapPanel(pn.side, pn.ov, pxW, pxH), cap: pn.cap, ov: pn.ov }; });
     // One crop for the three maps (they share mapLayout, so it only trims margins)...
     var pad = Math.round(pxH*0.02);
     var R = inkBox(inkExtents(shots.map(function (s) { return s.img; })), pad);
@@ -2042,7 +2132,7 @@ _VIEWER_JS = r'''
     // in frame at that angle -- no clipped corners, whatever angle they chose.
     var scam = { az:cam.az, el:cam.el, dist:cam.dist, tgt:cam.tgt.slice() };
     // reserve margin for the labels: left (elevation) + bottom (distance) big,
-    // right small, top for the N arrow. Box fills the rest and is panned into it.
+    // right + top small. Box fills the rest and is panned into it.
     fitView({L:0.13, R:0.075, T:0.07, B:0.085});
     var shots=[];
     panels.forEach(function (pn) {
@@ -2061,18 +2151,15 @@ _VIEWER_JS = r'''
     positionLabels(renderScene(true));
     draw();
     // Crop to what the three panels drew (terrain, block, axes, labels), then make
-    // room for the two things pinned to a CORNER rather than to the terrain: the
-    // compass (top-right) and the metrics callout (top, opposite the scar).
+    // room for the one thing pinned to a CORNER rather than to the terrain: the
+    // metrics callout (top, opposite the scar). No north arrow on the 3D figure.
     var E = inkExtents(shots.map(function (s) { return s.img; }));
     var pad = Math.round(pxH*0.02), gap = Math.round(pxH*0.012), R = inkBox(E, pad);
-    var nb = northFootprint(pxW);
-    reserveCorner(E, R, nb, nb, "right", 0, gap);
     var ovS = shots.filter(function (s) { return s.ov; })[0];
     var co = ovS ? calloutGeom(ovS.img.getContext("2d"), ovS.mvp, pxW, pxH, R) : null;
     if (co) reserveCorner(E, R, co.inset + co.bw, co.bh, co.onLeft ? "left" : "right", co.dy, gap);
     shots.forEach(function (s) {
       var g = s.img.getContext("2d");
-      drawNorth(g, s.mvp, pxW, pxH, R);
       if (s.ov && co) drawLandslideAnnotations(g, s.mvp, pxW, pxH, R, co.onLeft);
       s.img = cropCanvas(s.img, R);
     });
@@ -2114,6 +2201,25 @@ _VIEWER_JS = r'''
              ["Before image", CFG.before_date||"—"],
              ["After image", CFG.after_date||"—"]])
       .concat((CFG.extra_details||[]).filter(function (kv) { return !!kv[1]; }));
+  }
+  // The 3D slide's Details block as plain text, for imagery_details.txt in both figure
+  // ZIPs: the full set of rows (the map slide prints fewer, or a locator instead),
+  // the overlay names its legend shows, and how each source in the metadata CSV
+  // was searched.
+  function detailsText() {
+    var L = ["Landslide figure details", ""];
+    if (CFG.event_id) L.push("event_id: " + CFG.event_id);
+    figureDetailRows({}).forEach(function (kv) { L.push(kv[0] + ": " + kv[1]); });
+    if (layerMeta.length) {
+      L.push("", "Overlays:");
+      layerMeta.forEach(function (mm) { L.push("  " + mm.name); });
+    }
+    var srch = (CFG.scene_csv && CFG.scene_csv.searches) || [];
+    if (srch.length) {                       // the CSV's rows, and how they were found
+      L.push("", "How each source was searched:");
+      srch.forEach(function (s) { L.push("  " + s); });
+    }
+    return L.join("\r\n") + "\r\n";
   }
   function detailsWidth(g, rows) {          // the Details cell's text, widest line
     g.font = "bold 22px sans-serif";

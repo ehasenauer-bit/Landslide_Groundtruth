@@ -175,16 +175,60 @@ def _is_wrapped(peak, n_valid, zero_dn):
 # Dry-run (search_event) candidate cap per side, mirroring sar_imagery: the
 # preview's job is to show what was actually acquired near the event so the
 # scenes can be judged by eye, so it lists more than the 6 a Run composites, and
-# the cap grows with the window instead of silently truncating it. Each extra
-# candidate costs one more server-side quicklook render in the plugin's gallery,
-# hence the ceiling. Sentinel-2's revisit is ~5 days (longer where neighbouring
-# orbits don't overlap), so days/5 tracks the real supply.
+# the cap grows with the window. Each extra candidate costs one more server-side
+# quicklook render in the plugin's gallery, hence the ceiling. Sentinel-2's
+# revisit is ~5 days (longer where neighbouring orbits don't overlap), so days/5
+# tracks the real supply.
+#
+# The cap counts PASSES (dates), not STAC items: see _group_passes. It used to
+# count items, and one Sentinel-2 pass over a 15 km box is 2-3 MGRS tile granules,
+# so "12" listed only 4-6 dates. Measured 2026-12-01: Willow 2026-10-29 had 35
+# passes (92 granules) in its 60-day pre window and the old cap listed 5 of them.
 PREVIEW_LIMIT = 12
 PREVIEW_MAX_LIMIT = 24
 
 
 def _preview_limit_for(days):
+    """Passes (dates) the dry-run lists per side for a `days`-long window."""
     return max(PREVIEW_LIMIT, min(PREVIEW_MAX_LIMIT, round(days / 5)))
+
+
+# Granules of one platform this close in time are one pass. On Planetary Computer
+# every Sentinel-2 granule of a datatake carries the SAME datetime (the datatake
+# start); Landsat rows along one path are ~24 s apart; the next pass of the same
+# satellite over the same box is ~100 min later at best (and in practice days).
+PASS_GAP_S = 30 * 60
+
+
+def _group_passes(items):
+    """Group STAC items (nearest-first) into passes: the granules one satellite
+    imaged on one overpass — Sentinel-2 MGRS tiles, Landsat WRS rows.
+
+    Returns a list of passes, each a list of items, in the order each pass first
+    appears in `items` (so a nearest-first list gives nearest-first passes) and
+    with each pass's items in their input order. Every item lands in exactly one
+    pass: nothing is deduplicated (the 2026-09-06 S2B R129 two-granule split over
+    Iliamna is real on every catalogue). Items without a platform share one group,
+    so they split by time alone."""
+    order = {id(i): n for n, i in enumerate(items)}
+    by_platform = {}
+    for i in items:
+        by_platform.setdefault(i.properties.get("platform"), []).append(i)
+    passes = []
+    for its in by_platform.values():
+        its = sorted(its, key=lambda i: i.datetime)
+        cur = [its[0]]
+        for i in its[1:]:
+            if (i.datetime - cur[-1].datetime).total_seconds() <= PASS_GAP_S:
+                cur.append(i)
+            else:
+                passes.append(cur)
+                cur = [i]
+        passes.append(cur)
+    for p in passes:
+        p.sort(key=lambda i: order[id(i)])
+    passes.sort(key=lambda p: order[id(p[0])])
+    return passes
 
 
 def _no_cloud_cap(max_cloud):
@@ -206,14 +250,39 @@ def _bbox(lat, lon, radius_km):
 def windows(event_time: dt.datetime, pre_days=60, post_days=60):
     """Pre/post search windows (pre0, pre1, post0, post1) for an event.
 
-    Shared by the optical and PlanetScope paths so the dry-run preview, the
-    Sentinel-2/Landsat run, and the PlanetScope run all bound the same dates.
+    Shared by every source (Sentinel-2/Landsat preview and Run, PlanetScope,
+    Sentinel-1, DEM strips) so the day sliders mean the same thing in every tab.
     The pre window is always the pre_days before the event: the old --seasonal
     shift to a year-earlier window was removed (it handed Mt. Logan 2026-10-06
-    only 2025 pre scenes, gap 336-394 d)."""
-    pre0, pre1 = event_time - dt.timedelta(days=pre_days), event_time - dt.timedelta(days=1)
-    post0, post1 = event_time + dt.timedelta(days=1), event_time + dt.timedelta(days=post_days)
+    only 2025 pre scenes, gap 336-394 d).
+
+    The two sides meet AT the event time: pre ends one second before it, post starts
+    on it. They used to stop a day short each way (pre at event-1 d, post at
+    event+1 d), and the searches sent whole dates, so every scene from the day before
+    the event through the day after it was searched by neither side — the scenes
+    nearest the slide (St. Elias 2026-08-18 had a PlanetScope scene 11 h after it).
+    The event time is the seismic detection's, to the minute, so it splits before
+    from after by itself. Send these to a STAC search with stac_range, never as
+    whole dates: those would put an event-day scene on both sides.
+
+    The outer ends stay whole days (00:00 of the first pre day, 23:59:59 of the last
+    post day), exactly what the date-only searches covered, so nothing that used to
+    be listed at the far end of a window drops off."""
+    first = (event_time - dt.timedelta(days=pre_days)).date()
+    last = (event_time + dt.timedelta(days=post_days)).date()
+    pre0 = dt.datetime.combine(first, dt.time.min)
+    pre1 = event_time - dt.timedelta(seconds=1)
+    post0 = event_time
+    post1 = dt.datetime.combine(last, dt.time(23, 59, 59))
     return pre0, pre1, post0, post1
+
+
+def stac_range(start, end):
+    """A STAC datetime interval to the second, in UTC (the event time and every
+    window bound here are naive UTC). Use this, not f"{start.date()}/{end.date()}":
+    whole dates widen both ends to full days, so the pre and post windows from
+    `windows` would overlap on the event day and list its scenes on both sides."""
+    return f"{start:%Y-%m-%dT%H:%M:%SZ}/{end:%Y-%m-%dT%H:%M:%SZ}"
 
 
 def search_scenes(lat, lon, radius_km, start, end, collection, event_time,
@@ -240,7 +309,7 @@ def search_scenes(lat, lon, radius_km, start, end, collection, event_time,
         cat,
         collections=[collection],
         bbox=_bbox(lat, lon, radius_km),
-        datetime=f"{start.date()}/{end.date()}",
+        datetime=stac_range(start, end),
         query=query,
     )
     items = [i for i in items if i.datetime is not None]
@@ -742,9 +811,154 @@ def _stac_candidate(item, event_time, source, aoi_cloud_pct=None, aoi_snow_pct=N
                 geometry=item.geometry, bbox=list(item.bbox) if item.bbox else None)
 
 
+# The search's cloud filter judges each scene by its cloud OVER THE AOI (the
+# plugin's Cloud column), not the tile's eo:cloud_cover. Measured 2026-11-16 at
+# Iliamna: at low winter sun Sen2Cor files clear snow as cloud. Every tile there
+# from 2026-10-28 to 11-15 read 88-99% cloud with ~0% snow, so a 50% tile cap hid
+# them all, including a clear 2026-11-15 scene OmniCloudMask put at 24-37% over
+# the AOI. A hidden scene still costs its cloud read, so the search measures
+# nearest-first, a batch of passes per side at a time, until each side's list is
+# full, and gives up after AOI_FILL_ROUNDS batches (a cloudy season then reads up
+# to about that many lists' worth per side, and the farther rest goes unchecked —
+# which the result's notes say, per side).
+AOI_FILL_ROUNDS = 4
+
+
+def _filter_cloud(item, fractions):
+    """The cloud % the search filter judges `item` by: its AOI cloud, or the tile's
+    eo:cloud_cover where the AOI has no measurement (footprint misses the box or
+    every read failed). None when neither exists."""
+    aoi = (fractions.get(item.id) or (None,))[0]
+    return aoi if aoi is not None else item.properties.get("eo:cloud_cover")
+
+
+def _keep_by_aoi_cloud(sides, cap, lat, lon, radius_km, sensor, show_cloudy=False):
+    """The scenes on each side's nearest passes whose cloud over the AOI is at most
+    `cap`.
+
+    sides: {name: (items nearest-first, limit)}. `limit` counts PASSES (dates, see
+    _group_passes), not items, and every granule of a listed pass that passes the
+    filter is listed; a pass counts toward the limit once one of its granules is
+    kept. Reads nearest-first, a batch of passes at a time (see AOI_FILL_ROUNDS),
+    and stops a side once it holds `limit` passes. cap None or >= 100 is no
+    filter: the nearest `limit` passes, clouds and all, in one batch.
+
+    show_cloudy (the plugin's unticked cloud filter): the same reads as with the
+    filter on, but the scenes the cap hides on the side's `limit` NEAREST passes are
+    listed too, so the list is everything the filtered search lists plus the
+    cloudier scenes nearest the event. Unticking used to list only the nearest
+    passes and so dropped the clear scenes the filter had found further out (Willow
+    2026-11-14 at 0.0% cloud, the only clear post-event view; 2026-11-20 audit).
+
+    A scene with no measurement at all (no AOI cloud, no eo:cloud_cover) is kept:
+    it can't be judged, so it is shown.
+
+    Returns (kept, fractions, note, report): kept {name: [items]} nearest-first;
+    fractions {id: (cloud, snow, source, bad_data)} for every scene read; note the
+    first OmniCloudMask fallback note (or None); report {name: dict} accounting for
+    every scene in the side's window:
+      listed, listed_passes      items / passes listed
+      hidden                     read, cloudier than `cap`, not listed
+      unlisted, unlisted_passes  not listed for lying farther from the event than
+                                 the list reaches (read after the side filled, or
+                                 never read)
+      why    'cap' (the side filled) | 'rounds' (the reads ran out with the side
+             short) | None (nothing unlisted)
+      limit  the side's pass limit"""
+    nocap = _no_cloud_cap(cap)
+    kept = {s: [] for s in sides}
+    queue = {s: _group_passes(list(items)) if items else []
+             for s, (items, _lim) in sides.items()}
+    clear = {s: 0 for s in sides}        # passes holding a scene under the cap
+    seen = {s: 0 for s in sides}         # passes judged so far, nearest-first
+    listed_passes = {s: 0 for s in sides}
+    hidden = {s: 0 for s in sides}
+    late = {s: [0, 0] for s in sides}    # [items, passes] read after the side filled
+    fractions, note = {}, None
+
+    def over_cap(i):
+        c = None if nocap else _filter_cloud(i, fractions)
+        return c is not None and c > cap
+
+    for _ in range(1 if nocap else AOI_FILL_ROUNDS):
+        batch = {}
+        for s, (_items, lim) in sides.items():
+            need = lim - clear[s]
+            if need > 0 and queue[s]:
+                # a full list's worth on the first pass, then twice the shortfall
+                take = lim if nocap else max(4, min(lim, 2 * need))
+                batch[s], queue[s] = queue[s][:take], queue[s][take:]
+        if not batch:
+            break
+        f, n = _aoi_cloud_fractions([i for b in batch.values() for p in b for i in p],
+                                    lat, lon, radius_km, sensor)
+        fractions.update(f)
+        note = note or n
+        for s, passes in batch.items():
+            lim = sides[s][1]
+            for p in passes:
+                if clear[s] >= lim:
+                    late[s][0] += len(p)
+                    late[s][1] += 1
+                    continue
+                near = seen[s] < lim
+                seen[s] += 1
+                ok = [i for i in p if not over_cap(i)]
+                if ok:
+                    clear[s] += 1
+                shown = p if (show_cloudy and near) else ok
+                hidden[s] += len(p) - len(shown)
+                if shown:
+                    kept[s].extend(shown)
+                    listed_passes[s] += 1
+    report = {}
+    for s, (_items, lim) in sides.items():
+        unlisted = late[s][0] + sum(len(p) for p in queue[s])
+        report[s] = dict(listed=len(kept[s]), listed_passes=listed_passes[s],
+                         hidden=hidden[s], unlisted=unlisted,
+                         unlisted_passes=late[s][1] + len(queue[s]),
+                         why=(None if not unlisted
+                              else "cap" if clear[s] >= lim else "rounds"),
+                         limit=lim)
+    return kept, fractions, note, report
+
+
+def _withheld_notes(src, report, cap, show_cloudy):
+    """One line per side saying which of the window's scenes are NOT listed and why,
+    or nothing for a side that lists everything. A side that filled used to drop
+    the rest of its window without a word (Willow 2026-10-29: 76 pre scenes never
+    read, among them 2026-09-13 at 0.6% cloud; 2026-11-20 audit)."""
+    nocap = _no_cloud_cap(cap)
+    notes = []
+    for side, label, way in (("pre", "before", "earlier"), ("post", "after", "later")):
+        r = report.get(side)
+        if not r:
+            continue
+        parts = []
+        if r["hidden"]:
+            parts.append(f"{r['hidden']} cloudier than {cap:.0f}% over the AOI"
+                         + (f" (beyond the {r['limit']} dates nearest the event)"
+                            if show_cloudy else ""))
+        if r["why"] == "cap":
+            stop = (f"the list stops at the {r['limit']} dates nearest the event"
+                    if nocap else
+                    f"the list stops once {r['limit']} dates have a scene under "
+                    f"{cap:.0f}%")
+            parts.append(f"{r['unlisted']} on {r['unlisted_passes']} {way} date(s) — {stop}")
+        elif r["why"] == "rounds":
+            parts.append(f"{r['unlisted']} on {r['unlisted_passes']} {way} date(s), never "
+                         f"checked — the search stopped after {AOI_FILL_ROUNDS} rounds "
+                         f"of cloud reads with the list still short")
+        if parts:
+            notes.append(f"{src} {label}: {r['listed']} scene(s) on "
+                         f"{r['listed_passes']} date(s) listed. Not listed: "
+                         + "; ".join(parts) + ".")
+    return notes
+
+
 def search_event(lat, lon, radius_km, event_time: dt.datetime, pre_days=60,
                  post_days=60, auto_window=False, sensor="s2",
-                 cloud_weight=0.5, max_cloud_pct=None):
+                 cloud_weight=0.5, max_cloud_pct=None, show_cloudy=False):
     """Free dry-run: candidate Sentinel-2 OR Landsat scenes per side, no download.
 
     Searches exactly one sensor ('s2' or 'landsat') over the SAME window as
@@ -757,19 +971,26 @@ def search_event(lat, lon, radius_km, event_time: dt.datetime, pre_days=60,
     right way to auto-pick scenes to composite, but as a listing rule it hides
     the cloudy near-date acquisitions — the very scenes you need to see to judge
     whether a run's automatic pick was sensible, or to hand-pick a scene whose
-    cloud sits off the AOI. So the preview lists the nearest-in-time
-    _preview_limit_for(days) scenes per side; `cloud_weight` is accepted for
-    symmetry with fetch_event but not applied here — the plugin re-ranks the
-    returned rows with that same blend to mark the run's pick (★) among them.
+    cloud sits off the AOI. So the preview lists the scenes on the nearest-in-time
+    _preview_limit_for(days) passes (dates) per side, every granule of each;
+    `cloud_weight` is accepted for symmetry with fetch_event but not applied here —
+    the plugin re-ranks the returned rows with that same blend to mark the run's
+    pick (★) among them.
 
-    max_cloud_pct: whole-tile cloud cap (0-100); None or >= 100 -> no cap, every
-    acquisition in the window is listed. Tile-wide metric (the STAC filter), and
-    the only cloud handling on a Run is: it composites the scenes as acquired,
-    with no per-pixel cloud masking (see _composite), so what you see listed is
-    what you get. Each listed candidate also carries aoi_cloud_pct — the fraction
-    of the AOI box that is cloud/cirrus/shadow, read per-pixel from the
-    classification band (see _aoi_cloud_fractions) — the honest cloud-over-point
-    number the tile-wide cap can't give."""
+    max_cloud_pct: cloud cap (0-100) over the AOI — the candidate's aoi_cloud_pct,
+    the fraction of the AOI box that is cloud/cirrus/shadow (OmniCloudMask, see
+    _aoi_cloud_fractions) — NOT the tile's eo:cloud_cover, which at low sun calls
+    snow cloud (see AOI_FILL_ROUNDS). Scenes over the cap are read and dropped,
+    and the search reads further out until each side's list is full. None or
+    >= 100 -> no cap, the nearest passes are listed clouds and all. show_cloudy
+    keeps the cap's reach but lists the cloudier scenes on the nearest passes too
+    (see _keep_by_aoi_cloud). It only picks which scenes are LISTED: a Run
+    composites the scenes as acquired, with no per-pixel cloud masking (see
+    _composite), so what you see listed is what you get.
+
+    The result's `notes` say, per side, every scene in the window that is not
+    listed and why; `withheld` carries the same counts per side for the plugin's
+    message bar (dicts from _keep_by_aoi_cloud's report plus source, side, cap)."""
     coll = "sentinel-2-l2a" if sensor == "s2" else "landsat-c2-l2"
     src = _STAC_SOURCE[coll]
     pre0, pre1, post0, post1 = windows(event_time, pre_days, post_days)
@@ -783,15 +1004,24 @@ def search_event(lat, lon, radius_km, event_time: dt.datetime, pre_days=60,
     # _client), and both sides' scenes then go through ONE read batch, so the short
     # side's reads never leave workers idle while the other side waits its turn.
     from concurrent.futures import ThreadPoolExecutor
+    # No cloud predicate on the STAC search: every acquisition in the window,
+    # nearest first; the cap is applied to the AOI cloud below.
     with ThreadPoolExecutor(max_workers=2) as ex:
         f_pre = ex.submit(search_scenes, lat, lon, radius_km, pre0, pre1, coll,
-                          event_time, max_cloud=cloud, limit=pre_lim, cloud_weight=None)
+                          event_time, max_cloud=None, limit=None, cloud_weight=None)
         f_post = ex.submit(search_scenes, lat, lon, radius_km, post0, post1, coll,
-                           event_time, max_cloud=cloud, limit=post_lim, cloud_weight=None)
-        pre_items, post_items = f_pre.result(), f_post.result()
-    aoi, note = _aoi_cloud_fractions(pre_items + post_items, lat, lon, radius_km, sensor)
+                           event_time, max_cloud=None, limit=None, cloud_weight=None)
+        pre_all, post_all = f_pre.result(), f_post.result()
+    show_cloudy = bool(show_cloudy) and not _no_cloud_cap(cloud)
+    kept, aoi, note, report = _keep_by_aoi_cloud(
+        {"pre": (pre_all, pre_lim), "post": (post_all, post_lim)},
+        cloud, lat, lon, radius_km, sensor, show_cloudy=show_cloudy)
+    pre_items, post_items = kept["pre"], kept["post"]
+    notes = _withheld_notes(src, report, cloud, show_cloudy)
+    withheld = [dict(report[s], source=src, side=s, cap=cloud, show_cloudy=show_cloudy)
+                for s in ("pre", "post")]
     pre_aoi = post_aoi = aoi
-    return dict(source=src,
+    return dict(source=src, notes=notes, withheld=withheld,
                 pre=[_stac_candidate(i, event_time, src,
                                      *(pre_aoi.get(i.id) or (None, None, None, None)))
                      for i in pre_items],

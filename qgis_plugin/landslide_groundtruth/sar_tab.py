@@ -1,4 +1,4 @@
-"""The SAR (Sentinel-1) tab: cloud-free amplitude previews for pre/post visual
+"""The SAR tab (Sentinel-1 and NISAR): cloud-free amplitude previews for pre/post visual
 change inspection, from Planetary Computer's `sentinel-1-rtc` collection.
 
 Why SAR: radar sees through cloud and darkness, so where the optical tabs wait
@@ -61,6 +61,8 @@ and are skipped for a scene whose geometry could not be read. Every NISAR
 layer is named "NISAR …" and its detector settings are the C-band ones: one
 event (Iliamna) says they transfer, which is not a validation.
 """
+import hashlib
+import json
 import math
 import os
 import re
@@ -74,7 +76,7 @@ from qgis.PyQt.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel, QLineEdit,
     QPushButton, QComboBox, QDoubleSpinBox, QDateTimeEdit, QCheckBox,
     QProgressBar, QPlainTextEdit, QTableWidget, QTableWidgetItem, QSplitter,
-    QScrollArea, QGridLayout, QToolButton, QSlider, QApplication,
+    QScrollArea, QGridLayout, QToolButton, QSlider, QApplication, QSizePolicy,
 )
 from qgis.core import (Qgis, 
     QgsProject, QgsApplication, QgsRasterLayer, QgsVectorLayer, QgsRectangle,
@@ -91,6 +93,8 @@ from . import layover_dim
 from . import nisar_read
 from . import layer_group as lg
 from .flow_layout import FlowRow
+from .step_box import step_box, tinted
+from .table_fit import bound_height, fit_rows
 from .task import PipelineTask
 from .nisar_task import NisarReadTask
 from .dock import PRE_BG, POST_BG, ROW_FG, MUTED_FG, STATUS_COLORS
@@ -134,15 +138,17 @@ ORBIT_MODES = [
 # incoherent change-detection products (Jung & Yun 2020, doi:10.3390/rs12020265).
 # The paper's coherent (phase) methods need SLC/InSAR data RTC doesn't carry —
 # and its own finding is they fail over low-coherence natural terrain anyway.
-# Each is a checkbox: tick which change maps to compute. The two recommended
-# defaults (texture + brightness) fail in opposite ways and are meant to be read
-# together — see the tooltip in _build_change_box. Tuple is
+# Each is a checkbox: tick which change maps to compute. Texture and brightness
+# fail in opposite ways and are meant to be read together when both are ticked —
+# see the tooltip in _build_change_box. Tuple is
 # (key, checkbox label, before-scenes needed, checked by default).
 CD_PRODUCTS = [
-    ("mtcorr", "Texture — multi-temporal intensity correlation", 3, True),
-    ("tsint", "Brightness — intensity z-score", 2, True),
+    # Log-ratio alone is ticked by default (Ethan, 2026-11-11); the other three
+    # are opt-in. A project saved before then keeps the ticks it was saved with.
+    ("mtcorr", "Texture — multi-temporal intensity correlation", 3, False),
+    ("tsint", "Brightness — intensity z-score", 2, False),
     ("intcorr", "Norm. diff — intensity correlation", 2, False),
-    ("logratio", "Log-ratio of intensity", 1, False),
+    ("logratio", "Log-ratio of intensity", 1, True),
 ]
 # before-scenes each product needs, and human names, keyed for reuse in _cd_pick
 CD_NEED = {k: n for k, _l, n, _d in CD_PRODUCTS}
@@ -221,9 +227,8 @@ def _sensor(c):
 
 
 def _tag(c):
-    """Layer-name prefix: 'S1' / 'NISAR'. Every downstream name match keys on it
-    — the Fusion tab pools 'S1_change_*' files only — so NISAR rasters can
-    never be pooled with, or mistaken for, the benchmarked C-band ones."""
+    """Layer-name prefix: 'S1' / 'NISAR', so NISAR rasters can never be
+    mistaken for the benchmarked C-band ones."""
     return "NISAR" if _sensor(c) == NISAR else "S1"
 
 
@@ -276,17 +281,20 @@ class SarTab(QWidget):
         self._preview_fallback = None    # baked thumb to retry if a render fails
         self._tif_replies = []           # in-flight AOI-GeoTIFF downloads
         self._tif_pending = 0
-        self._preview_added = []         # raster layers added by the current preview
+        self._preview_added = []         # raster layers added by the current preview/Run
+        self._quick_layers = []          # quick-preview layers (replaced by the next render;
+                                         # full-detail layers stay until re-run)
         self._amp_group = None           # layer-tree folder the amplitude preview loads into
         self._preview_failed = []
         self._preview_mode = "preview"   # 'preview' (quick) | 'run' (full detail + save)
         self._preview_res = None         # effective render resolution of the last render
         self._preview_smooth = 0         # median window applied to the last render (0=off)
         self._preview_saved = []         # GeoTIFF paths saved by the current Run
+        self._raw_saved = []             # γ⁰ GeoTIFFs the current Run saved/reused
+        self._raw_failed = []            # scenes whose γ⁰ the current Run could not save
+        self._nisar_raw_jobs = {}        # job key -> (label, final γ⁰ path) of a Run
         self._gallery_replies = []       # in-flight quicklook-thumbnail requests
         self._footprint_layers = []      # scene-footprint vector layers on the map
-        self._cd_replies = []            # in-flight change-detection downloads
-        self._cd_pending = 0
         self._cd_paths = {}              # role ('pre0'…/'post') -> tif path
         self._cd_meta = None             # products/pol/window of the running compute
         self._cd_last_layers = []        # newest change maps (kept above amplitude previews)
@@ -299,10 +307,8 @@ class SarTab(QWidget):
         # numbered so the answers of an abandoned one are recognised and dropped
         self._nisar_batch = 0            # last batch number handed out
         self._nisar_amp_batch = -1       # the amplitude batch still listened to
-        self._nisar_cd_batch = -1        # the change-detection batch still listened to
         self._nisar_amp_task = None      # amplitude preview/Run reads in flight
         self._nisar_amp_jobs = {}        # job key -> (label, candidate)
-        self._nisar_cd_task = None       # change-detection reads in flight
         self._nisar_alive = []           # every NISAR task QGIS has not finished yet
         self._build_ui()
 
@@ -318,12 +324,23 @@ class SarTab(QWidget):
             "when optical scenes are clouded out.")
         intro.setWordWrap(True)
         intro.setStyleSheet("QLabel { color: palette(mid); }")
-        root.addWidget(intro)
+        # Work order, each box tinted for its step (theme.STEP_TINTS):
+        #   key (setup) / event (inputs) / the button row / change detection
+        #   (options) / candidate scenes, gallery, preview (results) / display
+        #   and pairing options / noise reduction / Log.
+        #   Prose sits behind "? Help".
+        help_toggle = self.dock.help_toggle
+        head = QHBoxLayout()
+        head.addStretch(1)
+        head.addWidget(help_toggle.button())
+        root.addLayout(head)
+        root.addWidget(help_toggle.adopt(intro))
 
-        root.addWidget(self._build_key_box())
+        root.addWidget(tinted("setup", self._build_key_box()))
 
         # --- event inputs (own copy; button pulls from the Sentinel tab) ---
-        form = QFormLayout()
+        event_frame, event_box = step_box("inputs", "Event location and time")
+        form = QFormLayout(event_box)
         self.lat_edit = QLineEdit()
         self.lat_edit.setPlaceholderText("e.g. 59.906992  (or paste '59.9070, -149.8233')")
         self.lon_edit = QLineEdit()
@@ -337,6 +354,10 @@ class SarTab(QWidget):
         self.radius_spin.setSingleStep(0.5)
         self.radius_spin.setValue(5.0)
         self.radius_spin.setSuffix(" km")
+        self.radius_spin.setToolTip(
+            "How far around the epicentre to search. 'Use it in every tab' in "
+            "the Detection box sets this to 15 km.")
+        # Search radius stays in the event box (Ethan, 2026-11-11): it is the AOI.
         form.addRow("Search radius", self.radius_spin)
 
         self.dt_edit = QDateTimeEdit()
@@ -385,18 +406,18 @@ class SarTab(QWidget):
             "it can catch a deposit Sentinel-1 misses — measured once, on "
             "Iliamna 2026-08-08, where HH log-ratio peaked 0.1 km from the "
             "seismic point. One event is not a validation: NISAR layers are "
-            "named 'NISAR …' and the Fusion tab never picks them for you.\n\n"
+            "named 'NISAR …' so they are never mistaken for Sentinel-1 ones.\n\n"
             "Searching is free; previews and change maps read the pixels from "
             "NASA Earthdata (log in once in the 'NASA Earthdata Login' box "
             "at the top of the Sentinel-2 / Landsat tab). Expect 10–25 s per NISAR scene, in the "
             "background.")
         form.addRow("", self.nisar_check)
-        root.addLayout(form)
+        root.addWidget(event_frame)
 
-        # --- collapsible option drop-downs (keep the tab compact) ---
-        root.addWidget(self._build_display_box())
-        root.addWidget(self._build_change_box())
-        root.addWidget(self._build_filter_box())
+        # --- collapsible option drop-downs (placed below, in work order) ---
+        display_frame = tinted("options", self._build_display_box())
+        change_frame = tinted("options", self._build_change_box())
+        filter_frame = tinted("advanced", self._build_filter_box())
 
         # --- buttons ---
         # FlowRow (not a fixed QHBoxLayout) so the four buttons wrap onto a
@@ -422,12 +443,14 @@ class SarTab(QWidget):
         self.run_btn = QPushButton("Run (full detail)")
         self.run_btn.setToolTip(
             "Full-resolution render of the same scene(s) at the Pixel size and "
-            "speckle filter set in 'Display && pairing options', and SAVES each "
-            "as a GeoTIFF under the tab's output folder "
-            "(out/interactive/sar/amplitude) so it persists after the session. "
-            "Lands in the same 'SAR …/… amplitude' layer folder, replacing the "
-            "quick preview. Slower than Preview — a full-size AOI render can take "
-            "a few seconds when the endpoint is cold.")
+            "speckle filter set in 'Display && pairing options'. SAVES each in "
+            "the project folder — the amplitude image (sar/amplitude) and the raw "
+            "gamma-naught that Compute change map reads (sar/full) — so it "
+            "persists and is never downloaded twice. Lands in a 'SAR …/… "
+            "amplitude full' layer folder, kept across quick previews. Compute "
+            "change map uses ONLY scenes run here, at the current Pixel size. "
+            "Slower than Preview — a full-size AOI render can take a few seconds "
+            "when the endpoint is cold.")
         self.run_btn.setEnabled(False)
         self.run_btn.clicked.connect(self._run_full)
         f = self.run_btn.font()
@@ -451,29 +474,35 @@ class SarTab(QWidget):
             "Sentinel-1 IW scenes are ~250 km wide, so your whole search area "
             "almost always sits inside one scene.")
         self.footprint_check.toggled.connect(self._on_footprint_toggle)
-        root.addWidget(self.footprint_check)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.hide()
         root.addWidget(self.progress)
+        # Change detection above the scenes, display options below them
+        # (Ethan, 2026-11-11 — swapped from the first layout).
+        root.addWidget(change_frame)
 
-        # --- outputs: candidate table / gallery / preview / log ---
-        split = QSplitter(Qt.Orientation.Vertical)
+        # --- results: candidate table / gallery / preview ---
+        # A plain stack in one results-tinted frame, not a splitter: a splitter
+        # keeps a pane's height when the box in it is closed (see dock.py).
+        results_frame = tinted("results")
+        split = results_frame.layout()
 
         tablebox = QWidget()
         tl = QVBoxLayout(tablebox)
         tl.setContentsMargins(0, 0, 0, 0)
-        tl.addWidget(QLabel(
+        tl.addWidget(bound_height(QLabel(
             "Candidate scenes  (★ = default same-track pair; tick the scenes to "
-            "preview on the map)"))
+            "preview on the map)")))
         # seismic-time bracket summary for the starred pair (see sar_pairing)
+        tl.addWidget(self.footprint_check)      # right under the heading
         self.pair_summary = QLabel("")
         self.pair_summary.setWordWrap(True)
         self.pair_summary.setTextFormat(Qt.TextFormat.PlainText)
         self.pair_summary.setVisible(False)
         self.pair_summary.setStyleSheet("QLabel { font-style: italic; padding: 2px 0; }")
-        tl.addWidget(self.pair_summary)
+        tl.addWidget(bound_height(self.pair_summary))
         self.table = QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels(
             ["Side", "Radar", "Date (UTC)", "Gap (d)", "Orbit", "Track", "AOI %",
@@ -486,14 +515,19 @@ class SarTab(QWidget):
         self.table.itemSelectionChanged.connect(self._preview_selected)
         self.table.itemDoubleClicked.connect(self._preview_row_on_map)
         tl.addWidget(self.table)
-        split.addWidget(tablebox)
+        split.addWidget(tablebox, 1)
+        # As tall as the rows the search found (table_fit), not the whole tab.
+        fit_rows(self.table, 160, containers=(tablebox, results_frame))
 
-        gallerybox = QWidget()
+        # Gallery and preview: closed by default (Ethan, 2026-11-11).
+        gallerybox = QgsCollapsibleGroupBox(
+            "Quicklook gallery (click a thumbnail to select its scene)")
+        gallerybox.setSaveCollapsedState(False)
+        gallerybox.setCollapsed(True)
         gl = QVBoxLayout(gallerybox)
-        gl.setContentsMargins(0, 0, 0, 0)
-        gl.addWidget(QLabel("Quicklook gallery (click a thumbnail to select its scene)"))
         self.gallery_scroll = QScrollArea()
         self.gallery_scroll.setWidgetResizable(True)
+        self.gallery_scroll.setMinimumHeight(280)    # when open; closed = title bar
         self.gallery_inner = QWidget()
         self.gallery_layout = QVBoxLayout(self.gallery_inner)
         self.gallery_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -501,32 +535,36 @@ class SarTab(QWidget):
         gl.addWidget(self.gallery_scroll, 1)
         split.addWidget(gallerybox)
 
-        previewbox = QWidget()
+        previewbox = QgsCollapsibleGroupBox("Scene preview (amplitude render)")
+        previewbox.setSaveCollapsedState(False)
+        previewbox.setCollapsed(True)
         pl = QVBoxLayout(previewbox)
-        pl.setContentsMargins(0, 0, 0, 0)
-        pl.addWidget(QLabel("Scene preview (amplitude render)"))
         self.preview = QLabel("Search, then select a scene to preview it.")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview.setWordWrap(True)
         self.preview.setStyleSheet("QLabel { background: palette(base); }")
+        # A fixed viewing height when open; Ignored because the pixmap is scaled
+        # TO the label, so its size must not feed back into the layout.
+        self.preview.setMinimumHeight(260)
+        self.preview.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                   QSizePolicy.Policy.Ignored)
         pl.addWidget(self.preview, 1)
         split.addWidget(previewbox)
+        root.addWidget(results_frame, 1)
 
-        logbox = QWidget()
+        # --- after the scenes: change detection, then the rarely-changed ---
+        root.addWidget(display_frame)
+        root.addWidget(filter_frame)
+
+        log_frame, logbox = step_box("advanced", "Log")
         lo = QVBoxLayout(logbox)
-        lo.setContentsMargins(0, 0, 0, 0)
-        lo.addWidget(QLabel("Log"))
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(1000)
+        self.log.setMinimumHeight(80)
         lo.addWidget(self.log)
-        split.addWidget(logbox)
-
-        split.setStretchFactor(0, 3)
-        split.setStretchFactor(1, 3)
-        split.setStretchFactor(2, 2)
-        split.setStretchFactor(3, 2)
-        root.addWidget(split, 1)
+        root.addWidget(log_frame)
+        root.addStretch()     # the height a short table gives up (table_fit)
 
     def _wrap(self, layout):
         w = QWidget()
@@ -678,11 +716,13 @@ class SarTab(QWidget):
             "track' means the same relative orbit number (t123), not merely "
             "ascending or descending — two ascending tracks see a slope from "
             "different angles, so only one track's scenes can feed a run. Run "
-            "Search first, then tick which products to compute. The two "
-            "recommended defaults are complementary: texture (multi-temporal "
-            "intensity correlation — the paper's most reliable detector) and "
-            "brightness (z-score — catches debris that uniformly brightens "
-            "smooth snow/ice, which texture methods cannot see). Speckle and "
+            "Search first, then tick which products to compute. Log-ratio is "
+            "ticked by default and needs only one before-scene. Texture and "
+            "brightness are complementary when there are enough before-scenes: "
+            "texture (multi-temporal intensity correlation — the paper's most "
+            "reliable detector) and brightness (z-score — catches debris that "
+            "uniformly brightens smooth snow/ice, which texture methods cannot "
+            "see). Speckle and "
             "false-positive filtering live in the Noise reduction panel below. "
             "Caution: wet snow, melt onset and freeze–thaw between the "
             "compared scenes also change radar brightness — compare scenes in "
@@ -690,7 +730,7 @@ class SarTab(QWidget):
             "not confirmed slides.")
         info.setWordWrap(True)
         info.setStyleSheet("QLabel { color: palette(mid); }")
-        form.addRow(info)
+        form.addRow(self.dock.help_toggle.adopt(info))     # behind "? Help"
 
         # One radar per run: the detectors difference ONE sensor's same-track
         # stack. Enabled once a search has returned NISAR scenes at all.
@@ -720,8 +760,8 @@ class SarTab(QWidget):
         form.addRow("Radar", self.cd_radar_combo)
 
         # one checkbox per detector — tick which change maps to compute. Each
-        # ticked product adds its own layer; the two defaults fail in opposite
-        # ways and are meant to be read together.
+        # ticked product adds its own layer; texture and brightness fail in
+        # opposite ways and are meant to be read together.
         cd_tips = {
             "mtcorr":
                 "Texture: compares each before×after correlation against the "
@@ -789,14 +829,16 @@ class SarTab(QWidget):
         self.cd_btn = QPushButton("Compute change map")
         self.cd_btn.setEnabled(False)
         self.cd_btn.setToolTip(
-            "Download raw (float) gamma-naught for the same-track scene pair — "
-            "or stack — over the AOI and compute the ticked change products. "
-            "Ticked table rows are honored when they fit the same-track rule "
-            "(too few ticked before-scenes are topped up from the same track, "
-            "logged); otherwise the ★ defaults are used. Speckle / blob / "
-            "normalization "
-            "filtering is taken from the Noise reduction panel. Each run adds "
-            "new layers, so you can compare products, windows and filters.")
+            "Compute the ticked change products from the same-track scene pair "
+            "— or stack — using ONLY scenes already rendered with 'Run (full "
+            "detail)' at the current Pixel size (their raw gamma-naught is saved "
+            "in the project folder, so nothing is downloaded here). Ticked table "
+            "rows are honored when they fit the same-track rule (too few ticked "
+            "before-scenes are topped up from the other full-detail scenes on "
+            "that track, logged); otherwise the ★ defaults are used. Speckle / "
+            "blob / normalization filtering is taken from the Noise reduction "
+            "panel. Each run adds new layers, so you can compare products, "
+            "windows and filters.")
         self.cd_btn.clicked.connect(self._run_change_detection)
         form.addRow(self.cd_btn)
 
@@ -833,8 +875,8 @@ class SarTab(QWidget):
             "both passes can see — among passes that see at least half the AOI "
             "(a pass that mostly misses the AOI is quiet only because it is "
             "missing). One primary is chosen for all four detectors, from the "
-            "log-ratio maps, so the Fusion tab never pools rasters led by "
-            "different passes. The choice and its numbers go to the Log.")
+            "log-ratio maps, so every detector is led by the same pass. The "
+            "choice and its numbers go to the Log.")
         self.cd_merge_rule_combo.currentIndexChanged.connect(self._merge_rule_changed)
         form.addRow("Merge rule", self.cd_merge_rule_combo)
         form.addRow("Primary pass", self.cd_merge_primary_combo)
@@ -874,10 +916,9 @@ class SarTab(QWidget):
             "there, or they claim opposite signs) are left out, because "
             "'strongest anomaly wins' otherwise paints them exactly like a real "
             "detection and over ice that is most of the AOI. Beneath it sits the "
-            "full merged raster, unticked — that is the one the Fusion tab "
-            "scores, and it deliberately keeps the disagreements: over six "
-            "truthed events they are enriched inside the scar, and dropping them "
-            "from the fused score made detection worse.")
+            "full merged raster, unticked, which deliberately keeps the "
+            "disagreements: over six truthed events they were enriched inside "
+            "the scar.")
         self.cd_merge_btn.clicked.connect(self._merge_clicked)
         form.addRow(self.cd_merge_btn)
         return box
@@ -901,7 +942,7 @@ class SarTab(QWidget):
             "and coarser Pixel size (Display panel), which also cut speckle.")
         info.setWordWrap(True)
         info.setStyleSheet("QLabel { color: palette(mid); }")
-        form.addRow(info)
+        form.addRow(self.dock.help_toggle.adopt(info))     # behind "? Help"
 
         # fade radar-layover slopes: the layover-facing side (east on descending,
         # west on ascending) reads as false high amplitude / false change
@@ -986,7 +1027,7 @@ class SarTab(QWidget):
         info.setOpenExternalLinks(True)
         info.setWordWrap(True)
         info.setStyleSheet("QLabel { color: palette(mid); }")
-        form.addRow(info)
+        form.addRow(self.dock.help_toggle.adopt(info))     # behind "? Help"
 
         self.key_edit = QLineEdit(
             self.settings.value("landslide/pc_subscription_key", "", type=str))
@@ -1153,17 +1194,17 @@ class SarTab(QWidget):
         (with 'cancelled'), so the pending counters reach zero and the buttons
         come back. `forget` (a new search) also stops listening to those
         batches, so whatever they still say about the OLD scenes is dropped."""
-        for attr in ("_nisar_amp_task", "_nisar_cd_task"):
-            t = getattr(self, attr, None)
-            if t is not None:
-                try:
-                    t.cancel()
-                except RuntimeError:
-                    pass                  # task already deleted by the manager
+        t = getattr(self, "_nisar_amp_task", None)
+        if t is not None:
+            try:
+                t.cancel()
+            except RuntimeError:
+                pass                      # task already deleted by the manager
         if forget:
-            self._nisar_amp_batch = self._nisar_cd_batch = -1
-            self._nisar_amp_task = self._nisar_cd_task = None
+            self._nisar_amp_batch = -1
+            self._nisar_amp_task = None
             self._nisar_amp_jobs = {}
+            self._nisar_raw_jobs = {}
 
     def _on_search_done(self):
         self._busy(False)
@@ -1756,11 +1797,12 @@ class SarTab(QWidget):
         mode='preview' is the FAST coarse look: a small fixed image (PREVIEW_PX),
         no client-side smoothing, dropped in from a throwaway temp file.
         mode='run' is the full-detail render at the chosen Pixel size + median
-        filter, and SAVES each GeoTIFF under out/interactive/sar/amplitude so it
-        survives the session. Both land in the same
-        "SAR <pre>/<post> amplitude <radius>km" folder — the radius comes from the
-        same search AOI either way — so a Run replaces the quick preview (and
-        vice versa).
+        filter, and SAVES each GeoTIFF in the project folder (sar/amplitude) so
+        it survives the session — plus the scene's raw γ⁰ on the same grid
+        (sar/full, _full_path), which is all Compute change map reads. The
+        folders say which is which: "SAR <pre>/<post> amplitude preview …" and
+        "… amplitude full …". A quick preview replaces the previous quick
+        preview only; full-detail layers stay until that scene is Run again.
 
         NISAR picks take the other road: no render service exists, so their
         pixels are read from the HDF5 on a background task (_start_nisar_amp)
@@ -1786,23 +1828,23 @@ class SarTab(QWidget):
         # or, more often, the ascending and the descending render of one event,
         # which share their dates AND their radius — otherwise produce two
         # top-level folders with the SAME name, told apart only by the "(2)"
-        # new_group appends, which lands on whichever was rendered second. The
-        # Fusion tab pairs on ground and will not pool across geometries, so
-        # picking the wrong one of those is a mismatch you cannot see from the
-        # tree.
+        # new_group appends, which lands on whichever was rendered second.
         minx, miny, maxx, maxy, radius = bbox
         only_nisar = all(_sensor(c) == NISAR for _label, c in picks)
         self._amp_group = lg.name("NISAR" if only_nisar else "SAR",
                                   lg.date_pair(pre, post), "amplitude",
+                                  "full" if mode == "run" else "preview",
                                   lg.radius_tag(radius),
                                   lg.orbit_tag(*(c.get("orbit_state")
                                                  for _label, c in picks)))
         self._clear_preview_layers()
         if mode == "run":
-            res = self.detail_combo.currentData() or 10
+            res, px = self._full_px(radius)
             k = self.smooth_combo.currentData()
-            px = int(min(2048, max(128, round(radius * 2 * 1000 / res))))
             res_txt = f"{res} m px"
+            # a re-run overwrites these scenes' files: take their old layers
+            # off the map first, so nothing is reading a file being rewritten
+            self._drop_layers_on([self._amp_save_path(c, res) for _l, c in picks])
         else:                                    # quick preview: fixed small image
             px = PREVIEW_PX
             res = max(1, round(radius * 2 * 1000 / px))   # effective, for the log
@@ -1812,6 +1854,8 @@ class SarTab(QWidget):
         self._preview_res = res
         self._preview_smooth = k
         self._preview_saved = []
+        self._raw_saved = []
+        self._raw_failed = []
         smooth = f", median {k}×{k}" if k else ""
         head = "Run (full detail)" if mode == "run" else "Preview (quick)"
         self._append_log(
@@ -1838,6 +1882,8 @@ class SarTab(QWidget):
             self._tif_replies.append(reply)
             reply.finished.connect(
                 lambda r=reply, l=label, cand=c: self._tif_loaded(r, l, cand))
+            if mode == "run":
+                self._fetch_raw(label, c, (minx, miny, maxx, maxy), px)
         if nisar_picks:
             self._start_nisar_amp(nisar_picks, (minx, miny, maxx, maxy), px)
 
@@ -1906,7 +1952,7 @@ class SarTab(QWidget):
             return
         self._nisar_batch += 1
         batch = self._nisar_amp_batch = self._nisar_batch
-        jobs, self._nisar_amp_jobs = [], {}
+        jobs, self._nisar_amp_jobs, self._nisar_raw_jobs = [], {}, {}
         for i, (label, c) in enumerate(picks):
             key = f"amp{i}"
             if self._preview_mode == "run":
@@ -1921,6 +1967,25 @@ class SarTab(QWidget):
                 cache_dir=self._nisar_cache_dir(),
                 scale=self.scale_combo.currentData(), lo=self.db_min.value(),
                 hi=self.db_max.value(), stretch=self.stretch_spin.value()))
+            if self._preview_mode != "run":
+                continue
+            # the Run also keeps the raw γ⁰ for Compute change map (the
+            # native window is cached, so this second read costs no download)
+            final = self._full_path(c)
+            if final and os.path.isfile(final):
+                self._raw_saved.append(final)
+                self._append_log(f"  γ⁰ for {label} already saved — reused")
+                continue
+            if not final:
+                continue
+            os.makedirs(os.path.dirname(final), exist_ok=True)
+            rkey = f"raw{i}"
+            self._nisar_raw_jobs[rkey] = (label, final)
+            self._tif_pending += 1
+            jobs.append(dict(
+                key=rkey, url=c["h5_url"], pol=self._pol_for(c.get("polarizations")),
+                bbox=bbox, px=px, out_path=final[:-4] + ".part.tif", kind="float",
+                cache_dir=self._nisar_cache_dir()))
         self._append_log(
             f"  NISAR: reading {len(jobs)} scene(s) from NASA Earthdata ({how}) in "
             f"the background — ~10–25 s each the first time over this AOI, "
@@ -1935,12 +2000,18 @@ class SarTab(QWidget):
     def _nisar_amp_done(self, batch, key, path, err, geom=None):
         if batch != self._nisar_amp_batch:
             return                        # an abandoned Preview/Run still reporting
+        if key in self._nisar_raw_jobs:
+            label, final = self._nisar_raw_jobs.pop(key)
+            if not self._nisar_amp_jobs and not self._nisar_raw_jobs:
+                self._nisar_amp_task = None
+            self._raw_done(label, final, path, err, geom)
+            return
         label, cand = self._nisar_amp_jobs.pop(key, (key, {}))
         if geom:
             # a copy, so the layover fade sees this read's measured geometry
             # without the search result itself changing underneath the table
             cand = dict(cand, **{k: geom.get(k) for k in NISAR_GEOM_KEYS})
-        if not self._nisar_amp_jobs:
+        if not self._nisar_amp_jobs and not self._nisar_raw_jobs:
             self._nisar_amp_task = None
         if path and self._amp_file_ready(path, label, cand):
             self._amp_one_done()
@@ -1956,6 +2027,138 @@ class SarTab(QWidget):
         self._tif_pending -= 1
         if self._tif_pending <= 0:
             self._finish_map_preview()
+
+    # ---------- full-detail γ⁰ (what Compute change map reads) ----------
+    def _full_px(self, radius):
+        """(requested m/px, grid size in px) for a full-detail render of a
+        `radius` km AOI — shared by Run and Compute change map so the γ⁰ a Run
+        saves is exactly the grid the change map wants. Capped at 2048 px (the
+        data API's ceiling), which coarsens wide AOIs."""
+        res = self.detail_combo.currentData() or 10
+        return res, int(min(2048, max(128, round(radius * 2 * 1000 / res))))
+
+    def _full_dir(self):
+        """<results>/sar/full: raw γ⁰ GeoTIFFs saved by Run (full detail)."""
+        return os.path.join(self.dock.results_dir(), "sar", "full")
+
+    def _full_path(self, c, pol=None):
+        """Where Run (full detail) keeps scene `c`'s raw γ⁰ for THIS AOI and
+        Pixel size, or None without a search AOI. The name is readable
+        (sensor/date/orbit/track/pol/res) plus a hash of scene id, pol, AOI box
+        and grid size, so a different AOI or Pixel size is a different file and
+        a stale one is never read as current."""
+        bbox = self._aoi_bbox()
+        if bbox is None:
+            return None
+        minx, miny, maxx, maxy, radius = bbox
+        res, px = self._full_px(radius)
+        pol = (pol or self._pol_for(c.get("polarizations")) or "").lower()
+        key = (f"{c.get('id')}|{pol}|{minx:.5f},{miny:.5f},{maxx:.5f},{maxy:.5f}"
+               f"|{px}")
+        h = hashlib.sha1(key.encode("utf-8")).hexdigest()[:8]
+        date = (c.get("date") or "")[:10] or "undated"
+        orbit = (c.get("orbit_state") or "")[:4] or "orb"
+        return os.path.join(
+            self._full_dir(),
+            f"{_tag(c)}_{date}_{orbit}_t{c.get('relative_orbit')}_{pol.upper()}"
+            f"_{res}m_{h}_g0.tif")
+
+    def _has_full(self, c, pol=None):
+        """True if scene `c` was Run in full detail at the current AOI/Pixel size."""
+        p = self._full_path(c, pol)
+        return bool(p) and os.path.isfile(p)
+
+    def _drop_layers_on(self, paths):
+        """Remove every map layer reading one of `paths` (before rewriting them)."""
+        want = {os.path.normcase(os.path.abspath(p)) for p in paths if p}
+        for lyr in list(QgsProject.instance().mapLayers().values()):
+            try:
+                src = lyr.source().split("|")[0]
+            except (RuntimeError, AttributeError):
+                continue
+            if src and os.path.normcase(os.path.abspath(src)) in want:
+                if lyr in self._quick_layers:
+                    self._quick_layers.remove(lyr)
+                lg.remove_layer(lyr)
+
+    def _fetch_raw(self, label, c, box, px):
+        """Run (full detail), Sentinel-1: save the scene's raw float γ⁰ on the
+        Run's grid into the project folder — the same request Compute change map
+        used to make — unless it is already there."""
+        final = self._full_path(c)
+        if not final:
+            return
+        if os.path.isfile(final):
+            self._raw_saved.append(final)
+            self._append_log(f"  γ⁰ for {label} already saved — reused")
+            return
+        minx, miny, maxx, maxy = box
+        pol = self._pol_for(c.get("polarizations"))
+        url = self._with_key(
+            f"{PC_DATA_URL}/item/bbox/{minx:.6f},{miny:.6f},{maxx:.6f},{maxy:.6f}.tif"
+            f"?collection={COLLECTION}&item={c['id']}"
+            f"&assets={pol}&nodata=-32768&width={px}&height={px}")
+        reply = QgsNetworkAccessManager.instance().get(QNetworkRequest(QUrl(url)))
+        self._tif_replies.append(reply)
+        self._tif_pending += 1
+        reply.finished.connect(
+            lambda r=reply, l=label, f=final: self._raw_loaded(r, l, f))
+
+    def _raw_loaded(self, reply, label, final):
+        if reply in self._tif_replies:
+            self._tif_replies.remove(reply)
+        status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+        ok = reply.error() == QNetworkReply.NetworkError.NoError and status == 200
+        data = bytes(reply.readAll())
+        reply.deleteLater()
+        part = None
+        err = f"HTTP {status or '—'}"
+        if ok and data:
+            try:
+                os.makedirs(os.path.dirname(final), exist_ok=True)
+                part = final[:-4] + ".part.tif"
+                with open(part, "wb") as f:
+                    f.write(data)
+            except OSError as e:
+                part, err = None, str(e)
+        self._raw_done(label, final, part, err, None)
+
+    def _raw_done(self, label, final, part, err, geom):
+        """One γ⁰ save finished (either radar). Written to a .part file and
+        renamed only when complete, so an interrupted Run never leaves a file
+        the change map would take for a finished one. A NISAR read's measured
+        look geometry goes in a sidecar for the change map's layover fade."""
+        try:
+            if not part:
+                raise OSError(err or "no data")
+            os.replace(part, final)
+            if geom:
+                with open(final[:-4] + ".geom.json", "w") as f:
+                    json.dump({k: geom.get(k) for k in NISAR_GEOM_KEYS}, f)
+            self._raw_saved.append(final)
+            self._append_log(f"  saved γ⁰ for {label} → {os.path.basename(final)}")
+        except OSError as e:
+            self._raw_failed.append(label)
+            self._append_log(f"  could not save γ⁰ for {label} ({e}) — Compute "
+                             f"change map will not be able to use it")
+            if part:
+                self._unlink_quiet(part)
+        self._amp_one_done()
+
+    @staticmethod
+    def _unlink_quiet(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    def _full_geom(self, path):
+        """The look geometry saved beside a NISAR γ⁰ file ({} if none)."""
+        try:
+            with open(path[:-4] + ".geom.json") as f:
+                return {k: v for k, v in json.load(f).items() if k in NISAR_GEOM_KEYS}
+        except (OSError, ValueError, AttributeError):
+            return {}
 
     def _amp_out_dir(self):
         """Output folder for saved Run amplitude GeoTIFFs, mirroring _collect's
@@ -2019,6 +2222,8 @@ class SarTab(QWidget):
                 return False
             lg.add_to_group(lyr, self._amp_group)
             self._preview_added.append(lyr)
+            if self._preview_mode != "run":
+                self._quick_layers.append(lyr)
             if self._preview_mode == "run":
                 self._preview_saved.append(path)
                 self._append_log(f"  loaded {label} → saved {os.path.basename(path)}")
@@ -2103,6 +2308,12 @@ class SarTab(QWidget):
             if self._preview_saved:
                 msg += (f" Saved {len(self._preview_saved)} GeoTIFF(s) to "
                         f"{self._amp_out_dir()}.")
+            if self._raw_saved:
+                msg += (f" {len(self._raw_saved)} scene(s) ready for Compute "
+                        f"change map.")
+            if self._raw_failed:
+                msg += (f" γ⁰ could not be saved for {len(self._raw_failed)} "
+                        f"scene(s) — Run them again before Compute change map.")
             if self._preview_failed:
                 msg += f" {len(self._preview_failed)} scene(s) failed to load."
             self.iface.messageBar().pushInfo("SAR", msg)
@@ -2110,8 +2321,12 @@ class SarTab(QWidget):
             self._warn("Preview on map: no scene could be loaded.")
 
     def _clear_preview_layers(self):
-        for lyr in self._preview_added:
+        """Take the previous QUICK preview off the map. Full-detail layers are
+        saved results and stay (a re-run of the same scene replaces its own
+        layer, see _drop_layers_on)."""
+        for lyr in self._quick_layers:
             lg.remove_layer(lyr)
+        self._quick_layers = []
         self._preview_added = []
 
     def _zoom_to_aoi(self):
@@ -2156,14 +2371,20 @@ class SarTab(QWidget):
         Returns None only if NONE of the ticked products can run.
 
         Only one radar's scenes are considered — every list below, ticks
-        included, is that radar's alone (see _cd_radar for which)."""
+        included, is that radar's alone (see _cd_radar for which).
+
+        And only scenes already rendered with Run (full detail) at the current
+        AOI and Pixel size (_has_full): the change map reads their saved γ⁰,
+        so it compares exactly the scenes you looked at in full, and downloads
+        nothing. A ticked scene that was not Run is left out, logged."""
         result = self._search_result or {}
         radar = self._cd_radar()
         if (self.cd_radar_combo.isEnabled()
                 and radar != self.cd_radar_combo.currentData()):
             # the ticks chose the other radar: say so, and let the box show it
             self._append_log(
-                f"note: using {radar} — every ticked after-scene is {radar} "
+                f"note: using {radar} — every ticked or full-detail after-scene "
+                f"is {radar} "
                 f"(the Radar box said {self.cd_radar_combo.currentData()}; "
                 f"switched to match)")
             i = self.cd_radar_combo.findData(radar)
@@ -2185,8 +2406,7 @@ class SarTab(QWidget):
             self._append_log(
                 f"note: {other} ticked row(s) of the other radar left out — the "
                 f"change map uses {radar} only (Radar, in this panel)")
-        post_pool = ticked_post or post_all
-        if not post_pool:
+        if not post_all:
             elsewhere = [c for c in result.get("post", []) if _sensor(c) != radar]
             self._warn(
                 f"Change detection needs a {radar} scene AFTER the event — none in "
@@ -2195,6 +2415,24 @@ class SarTab(QWidget):
                  f"after-scene(s): switch Radar in the Change detection panel."
                  if elsewhere else ""))
             return None
+        # full-detail scenes only (see docstring)
+        skipped = [c for c in ticked_pre + ticked_post if not self._has_full(c)]
+        if skipped:
+            self._append_log(
+                f"note: {len(skipped)} ticked scene(s) not Run in full detail at "
+                f"this Pixel size left out: " +
+                ", ".join((c.get("date") or "")[:10] for c in skipped))
+        pre_all = [c for c in pre_all if self._has_full(c)]
+        post_all = [c for c in post_all if self._has_full(c)]
+        ticked_pre = [c for c in ticked_pre if self._has_full(c)]
+        ticked_post = [c for c in ticked_post if self._has_full(c)]
+        if not post_all:
+            self._warn(
+                f"No {radar} after-scene has been Run in full detail at this Pixel "
+                f"size ({self.detail_combo.currentData() or 10} m). Tick the after-scene and its same-track before-scene(s), "
+                f"click 'Run (full detail)', then Compute change map.")
+            return None
+        post_pool = ticked_post or post_all
         # frames must image the event point: adjacent frames of one pass share
         # the track number but cover different ground — an off-event frame can
         # share ZERO pixels with the other side's frame (see _covers_event)
@@ -2221,10 +2459,10 @@ class SarTab(QWidget):
         if not pool:
             self._warn(
                 f"No before-scene on the post scene's relative orbit "
-                f"(track t{track}, {direction}) — 'same track' means the same "
-                f"repeat orbit, not just {direction}. Widen the before window "
-                f"and search again, or tick an after-scene on a track that does "
-                f"have before-scenes.")
+                f"(track t{track}, {direction}) has been Run in full detail at "
+                f"this Pixel size — 'same track' means the same repeat orbit, not "
+                f"just {direction}. Tick t{track} before-scene(s), click 'Run "
+                f"(full detail)', then Compute change map.")
             return None
         # ticks steer the preview; honor them here but never let a thin tick set
         # block a product the search actually has scenes for (see docstring)
@@ -2258,25 +2496,25 @@ class SarTab(QWidget):
             else:
                 self._append_log(
                     f"note: {CD_NAMES[m]} needs {CD_NEED[m]} before-date(s) on "
-                    f"track t{track} — only {n} available; skipped (try "
-                    f"{alt[m]}, or widen the before window).")
+                    f"track t{track} — only {n} Run in full detail; skipped (try "
+                    f"{alt[m]}, or Run more before-scenes in full detail).")
         if not products:
             dates = ", ".join((c.get("date") or "")[:10] for c in pre_pool)
             self._append_log(
                 f"Change detection stopped: the after-scene is on relative orbit "
                 f"t{track} ({direction}), and only {n} before-date(s) on that "
-                f"same orbit are available ({dates}). Scenes on the other tracks "
+                f"same orbit have been Run in full detail ({dates}). Scenes on the other tracks "
                 f"in the table — even other {direction} ones — image these slopes "
                 f"from a different angle, so they cannot be differenced pixel by "
                 f"pixel." + (f" {off_frame} t{track} frame(s) were excluded: their "
                              f"footprint does not reach the event point."
                              if off_frame else ""))
             self._warn(
-                f"Not enough before-scenes on the after-scene's own repeat orbit "
-                f"(t{track}, {direction}): {n} date(s), and the ticked products "
-                f"need {need}. Widen the before window and search again, tick a "
-                f"lower-requirement product (Log-ratio needs 1), or tick an "
-                f"after-scene on a better-covered track. See the log for detail.")
+                f"Not enough full-detail before-scenes on the after-scene's own "
+                f"repeat orbit (t{track}, {direction}): {n} date(s) Run in full "
+                f"detail, and the ticked products need {need}. Run more t{track} "
+                f"before-scenes in full detail, tick a lower-requirement product "
+                f"(Log-ratio needs 1), or widen the before window. See the log.")
             return None
         count = (MT_MAX_PRE if any(m in ("mtcorr", "tsint") for m in products)
                  else max(CD_NEED[m] for m in products))
@@ -2379,7 +2617,15 @@ class SarTab(QWidget):
         still ran NISAR, and its reads failing read as 'change detection is
         broken' when Sentinel-1 was right there and ticked. The Radar box only
         breaks the tie — both radars' after-scenes ticked (the default ★ pairs)
-        or none — and is Sentinel-1 until a search has offered NISAR."""
+        or none — and is Sentinel-1 until a search has offered NISAR.
+
+        Only scenes Run in full detail count (_has_full), since those are all
+        the change map can use. Measured trap (Mt. Vancouver, 2026-11-10): the
+        Sentinel-1 t123 pair was Run in full detail, a NISAR after-scene was
+        still ticked, the ticks picked NISAR and the run stopped with "no NISAR
+        after-scene has been Run in full detail". So: ticked full-detail
+        after-scenes first; else the one radar that has any full-detail
+        after-scene; else the Radar box."""
         if not self.cd_radar_combo.isEnabled():
             return S1
         posts = set()
@@ -2388,10 +2634,15 @@ class SarTab(QWidget):
             if head is None or head.checkState() != Qt.CheckState.Checked:
                 continue
             side, c = self._candidate_by_id(head.data(Qt.ItemDataRole.UserRole + 1))
-            if c and side == "post":
+            if c and side == "post" and self._has_full(c):
                 posts.add(_sensor(c))
         if len(posts) == 1:
             return posts.pop()
+        if not posts:
+            full = {_sensor(c) for c in (self._search_result or {}).get("post", [])
+                    if self._has_full(c)}
+            if len(full) == 1:
+                return full.pop()
         return self.cd_radar_combo.currentData() or S1
 
     def _cd_pol(self, cands):
@@ -2435,11 +2686,30 @@ class SarTab(QWidget):
             roles[f"pre{i}"] = c
             pre_roles.append(f"pre{i}")
         pol = self._cd_pol(list(roles.values()))
-        self.dock._ensure_network_timeout()
-        res = self.detail_combo.currentData() or 10
+        # every role's γ⁰ is the file its Run (full detail) saved — nothing is
+        # downloaded here. _cd_pick only offers scenes that have one; this
+        # catches a polarization other than the one they were Run at.
+        paths, missing = {}, []
+        for role, c in roles.items():
+            path = self._full_path(c, pol)
+            if path and os.path.isfile(path):
+                paths[role] = path
+                if _sensor(c) == NISAR:
+                    # the read's measured look, onto this compute's own copy
+                    # (feeds the layover fade and the merge's terrain masks)
+                    geom = self._full_geom(path)
+                    if geom:
+                        roles[role] = dict(c, **geom)
+            else:
+                missing.append((c.get("date") or "")[:10])
+        if missing:
+            self._warn(
+                f"Change detection: {', '.join(missing)} not Run in full detail "
+                f"at {pol.upper()} — Run (full detail) those scenes first.")
+            return
         k = self.cd_window_combo.currentData()
         minx, miny, maxx, maxy, radius = bbox
-        px = int(min(2048, max(128, round(radius * 2 * 1000 / res))))
+        res, px = self._full_px(radius)
         # What the render will ACTUALLY be. The 2048 cap is a hard ceiling on the
         # data API request, so past ~20 km radius at 20 m (or ~10 km at 10 m) the
         # Pixel size control stops having any effect and the grid coarsens
@@ -2458,10 +2728,8 @@ class SarTab(QWidget):
             radionorm=self.radionorm_check.isChecked(),
             radius=radius, px=px, eff_res=eff_res,
             stats_only=self.cd_stats_only_check.isChecked())
-        self._cd_paths = {}
-        self._cd_pending = len(roles)
+        self._cd_paths = paths
         self._cd_last_layers = []
-        self.cd_btn.setEnabled(False)
         radar = _sensor(post)
         self._append_log(
             ("Change detection — NISAR L-band, experimental (" if radar == NISAR
@@ -2502,105 +2770,13 @@ class SarTab(QWidget):
                 "  note: this stack mixes NISAR " + " and ".join(sorted(products_seen))
                 + " products, which are calibrated differently — a radiometric "
                 "offset between them can read as change")
-        if radar == NISAR:
-            self._start_nisar_cd(roles, (minx, miny, maxx, maxy), px, pol)
-            return
-        # raw float32 gamma-naught: same bbox endpoint as the visual preview but
-        # WITHOUT rescale/colormap, so pixel values are data, not display bytes
-        for role, c in roles.items():
-            url = self._with_key(
-                f"{PC_DATA_URL}/item/bbox/"
-                f"{minx:.6f},{miny:.6f},{maxx:.6f},{maxy:.6f}.tif"
-                f"?collection={COLLECTION}&item={c['id']}"
-                f"&assets={pol}&nodata=-32768&width={px}&height={px}")
-            reply = QgsNetworkAccessManager.instance().get(
-                QNetworkRequest(QUrl(url)))
-            self._cd_replies.append(reply)
-            reply.finished.connect(
-                lambda r=reply, ro=role: self._cd_tif_loaded(r, ro))
-
-    def _start_nisar_cd(self, roles, bbox, px, pol):
-        """The NISAR road to _cd_compute: read every role's raw gamma-naught onto
-        the AOI grid on a background task and record it in _cd_paths, exactly
-        where a Planetary Computer download would have put it."""
-        how, why = self._nisar_auth(list(roles.values()))
-        if how is None:
-            self._warn("NISAR change detection: " + why)
-            self.cd_btn.setEnabled(True)
-            return
-        self._nisar_batch += 1
-        batch = self._nisar_cd_batch = self._nisar_batch
-        jobs = []
-        for role, c in roles.items():
-            if not c.get("h5_url"):
-                self._cd_role_done(role, "", "the search listed no HTTPS file for it")
-                continue
-            fd, path = tempfile.mkstemp(suffix=".tif", prefix=f"landslide_cd_{role}_")
-            os.close(fd)
-            jobs.append(dict(key=role, url=c["h5_url"], pol=pol, bbox=bbox, px=px,
-                             out_path=path, kind="float",
-                             cache_dir=self._nisar_cache_dir()))
-        if not jobs:
-            return
-        self._append_log(
-            f"  NISAR: reading {len(jobs)} scene(s) from NASA Earthdata ({how}) in "
-            f"the background — ~10–25 s each the first time over this AOI")
-        task = NisarReadTask(batch, jobs, "NISAR L-band change detection")
-        task.logLine.connect(self._append_log)
-        task.jobDone.connect(self._nisar_cd_done)
-        self._nisar_cd_task = task
-        self._keep_task(task)
-        QgsApplication.taskManager().addTask(task)
-
-    def _nisar_cd_done(self, batch, role, path, err, geom=None):
-        if batch != self._nisar_cd_batch:
-            return                        # a search replaced this stack meanwhile
-        roles = (self._cd_meta or {}).get("roles") or {}
-        if path and geom and role in roles:
-            # onto this compute's own copy of the role, which is where
-            # _cd_compute reads the post scene's geometry for the fade and the
-            # _cd_results entry the merge's terrain masks use
-            roles[role] = dict(roles[role],
-                               **{k: geom.get(k) for k in NISAR_GEOM_KEYS})
-        self._cd_role_done(role, path, err)
-
-    def _cd_role_done(self, role, path, err):
-        """One NISAR role read (or failed); the last one starts the compute."""
-        if path:
-            self._cd_paths[role] = path
-        else:
-            self._append_log(f"  could not read the {role} scene: {err}")
-        self._cd_pending -= 1
-        if self._cd_pending <= 0:
-            self._nisar_cd_task = None
-            self._cd_compute()
-
-    def _cd_tif_loaded(self, reply, role):
-        if reply in self._cd_replies:
-            self._cd_replies.remove(reply)
-        status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
-        ok = reply.error() == QNetworkReply.NetworkError.NoError and status == 200
-        data = bytes(reply.readAll())
-        reply.deleteLater()
-        if ok and data:
-            try:
-                fd, path = tempfile.mkstemp(suffix=".tif",
-                                            prefix=f"landslide_cd_{role}_")
-                with os.fdopen(fd, "wb") as f:
-                    f.write(data)
-                self._cd_paths[role] = path
-            except OSError:
-                pass
-        if role not in self._cd_paths:
-            hint = " (HTTP 401/403 — check the key)" if status in (401, 403) else ""
-            self._append_log(
-                f"  could not fetch the {role} scene (HTTP {status or '—'}){hint}")
-        self._cd_pending -= 1
-        if self._cd_pending <= 0:
-            self._cd_compute()
+        for role in pre_roles + ["post"]:
+            self._append_log(f"  {role} γ⁰: {os.path.basename(paths[role])}")
+        self._cd_compute()
 
     def _cd_compute(self):
-        """All downloads landed: run the detector and add the styled result."""
+        """Every role's saved γ⁰ is in _cd_paths: run the detectors and add the
+        styled result."""
         import numpy as np
         meta = self._cd_meta or {}
         roles = meta.get("roles", {})
@@ -2639,7 +2815,7 @@ class SarTab(QWidget):
                            else sar_change.median_filter(arr, valid, sk))
                 arrs[role], valids[role] = arr, valid
             self._append_log(
-                "  scenes downloaded" +
+                "  scenes read" +
                 (f", speckle-filtered ({speckle[0]} {speckle[1]}×{speckle[1]})"
                  if speckle else "") + " — computing…")
             pres = [arrs[r] for r in pre_roles]
@@ -2692,8 +2868,8 @@ class SarTab(QWidget):
         pre_d = (roles[pre_roles[0]].get("date") or "")[:10]
         post_d = (roles["post"].get("date") or "")[:10]
         tail = f"(t{track} {pol}, {k}×{k})"
-        # 'S1' / 'NISAR' leads every name: the Fusion tab pools S1_change_* only,
-        # so a NISAR map can be fused by hand but never pooled with C-band ones
+        # 'S1' / 'NISAR' leads every name, so a NISAR map is never mistaken for
+        # a C-band one
         radar = _sensor(roles["post"])
         tg = _tag(roles["post"])
         # short product tag per change metric, for the layer-tree subfolder name
@@ -2752,8 +2928,7 @@ class SarTab(QWidget):
                 # Durable float32 export FIRST, before any display baking. The
                 # layover fade writes RGBA and destroys the signed values, and a
                 # tempfile does not survive the session — so the ANALYSIS product
-                # is written unconditionally, under the layer's own name, for the
-                # Fusion tab to consume.
+                # is written unconditionally, under the layer's own name.
                 data_path = self._cd_export_float(label, out, gt, proj, meta)
                 try:
                     fd, opath = tempfile.mkstemp(suffix=".tif",
@@ -3007,8 +3182,8 @@ class SarTab(QWidget):
 
         The layer label carries only dates, track, polarization and window k, but
         the grid and the values depend on much more, and anything left out of this
-        tag is a file silently overwritten in place — with the Fusion tab then
-        reading pixels that no longer match the layer it was told to fuse.
+        tag is a file silently overwritten in place — with any layer already
+        loaded from it then showing pixels that no longer match its name.
 
         RADIUS leads, because it is the only complete key for the grid. It was
         missing, and `res` did not cover for it: past the 2048-pixel render cap
@@ -3041,7 +3216,7 @@ class SarTab(QWidget):
         Always written, even when the layover fade is on: the fade bakes a colour
         ramp into RGBA, so true values would otherwise survive only in
         self._cd_results -- in memory, capped at 12 and cleared on the next
-        Search. The fusion tab consumes these files, so a tempfile would not do.
+        Search. These files are the durable product, so a tempfile would not do.
         Returns the path, or None if the write failed (never fatal: the layer
         still loads from the temp copy)."""
         try:
@@ -3261,9 +3436,8 @@ class SarTab(QWidget):
         detector's first geometry.
 
         Decided once, from the log-ratio maps when there are any (the benchmarked
-        detector), because the Fusion tab MAX-pools the four detectors: rasters
-        led by different passes would bring the cross-pass max — the very
-        inflation fill-only exists to avoid — back in at the pooling step."""
+        detector), so all four detectors are led by the same pass and stay
+        comparable with each other."""
         want = self.cd_merge_primary_combo.currentData() or "auto"
         mkey = "logratio" if "logratio" in by_prod else next(iter(by_prod))
         sel = by_prod[mkey]
@@ -3298,13 +3472,12 @@ class SarTab(QWidget):
 
     def _emit_filled(self, mkey, results, masks, primary_key, NAME, group):
         """Write and load one detector's fill-only merge: the filled change raster
-        (the heat map, and what the Fusion tab reads) and its source map.
+        (the heat map) and its source map.
         Returns (group, added?).
 
         Named "S1 change <det> FILLED <primary> from <other> ... fill-<primary>"
-        so the fill token sits in the tail _sar_siblings keys on: filled rasters
-        pool with each other (same primary, same settings) and never with the
-        strongest-wins MERGED rasters, whose pixels were chosen differently."""
+        so a filled raster is never confused with a strongest-wins MERGED one,
+        whose pixels were chosen differently."""
         keys = [r["direction"] or f"t{r['track']}" for r in results]
         p = keys.index(primary_key) if primary_key in keys else 0
         label_name = NAME.get(mkey, mkey)
@@ -3425,27 +3598,24 @@ class SarTab(QWidget):
             self.iface.messageBar().pushInfo(
                 "SAR", f"Filled {added} product(s): one pass leads, the other only "
                 "fills where it was blind. The 'source' layer shows which pixels "
-                "came from where; the filled raster is the one the Fusion tab "
-                "reads.")
+                "came from where.")
         elif added:
             self.iface.messageBar().pushInfo(
                 "SAR", f"Merged {added} product(s) across geometries — read the "
                 "confidence layer: 2 = both orbits agree (strong), 1 = recovered "
                 "from one orbit (other blind), 3 = orbits disagree and are left "
                 "out of the heat map on top (the full raster is loaded unticked "
-                "beneath it, and is the one the Fusion tab reads).")
+                "beneath it).")
 
     def _merge_geometries_action(self, cd_results, radar, rule):
         """One radar's merge (see _merge_clicked): every product's newest asc and
         desc maps, strongest-wins or fill-only per `rule`. Returns how many
         products were merged (or filled)."""
         tg = "NISAR" if radar == NISAR else "S1"
-        # EXACTLY the spellings _cd_compute uses for the single-geometry layers.
-        # They used to read "brightness-z" / "MT-corr" here, which no other part
-        # of the plugin says: the Fusion tab's measure auto-detect knows
-        # "brightness z" and "MT int-corr", found neither, and silently scored a
-        # merged raster as a log-ratio against a 3.0 floor — which admits nothing
-        # at all from MT int-corr, whose values live in 0–1.
+        # EXACTLY the spellings _cd_compute uses for the single-geometry layers,
+        # so a merged layer is named like the layers it was merged from. They
+        # used to read "brightness-z" / "MT-corr" here, which no other part of
+        # the plugin says.
         NAME = {"logratio": "log-ratio", "intcorr": "int-corr",
                 "tsint": "brightness z", "mtcorr": "MT int-corr"}
         # group by product, newest first; keep the latest result per orbit direction
@@ -3525,10 +3695,8 @@ class SarTab(QWidget):
                     f"every geometry (NoData — Sentinel-1 cannot see them)")
             # The tail mirrors a single-geometry layer's — "(t36 VV, 7×7)" — but
             # names EVERY track that went in, so the file becomes
-            # S1_change_log-ratio_MERGED_..._to_<post>_t36+131_VV_7x7_….tif.
-            # That is what lets the Fusion tab pool the merged detectors with each
-            # other (_sar_siblings keys on the post date plus this tail) while
-            # never pooling a merged raster with a single-geometry one.
+            # S1_change_log-ratio_MERGED_..._to_<post>_t36+131_VV_7x7_….tif, and
+            # a merged file is never confused with a single-geometry one.
             tracks = "+".join(str(t) for t in sorted(
                 {r["track"] for r in results if r.get("track") is not None}))
             tail = f"(t{tracks or '?'} {r0['pol'].upper()}, {r0['k']}×{r0['k']})"
@@ -3536,7 +3704,6 @@ class SarTab(QWidget):
                      f"{pre_d}→{post_d} {tail}")
             # Durable float32 export FIRST, exactly as a single-geometry compute
             # does it. A merged raster used to exist only as a tempfile, so the
-            # Fusion tab could not glob its siblings (pooling silently off), the
             # layer went stale when the temp dir was swept, and there was no
             # metadata beside it to date the event from.
             tag_meta = dict(radius=r0.get("radius"), eff_res=r0.get("eff_res"),
@@ -3550,16 +3717,11 @@ class SarTab(QWidget):
             # The heat map you READ is the agreeing-only copy: "strongest anomaly
             # wins" paints a conf-3 contradiction exactly like a real detection,
             # and over ice that is most of the AOI. The full max-pooled raster is
-            # still written, still loaded and still what the Fusion tab scores —
-            # see sar_change.agreeing_only for why dropping the disagreements
-            # from the SCORE was measured and rejected.
+            # still written and still loaded — see sar_change.agreeing_only for
+            # why dropping the disagreements from it was measured and rejected.
             shown, n_hidden = sar_change.agreeing_only(merged, conf)
-            # NOT "S1 change ..." like every analysis product: FusionTab's
-            # _sar_siblings globs "S1_change_*_to_<post>_t<tracks>_<POL>_*" to pool
-            # the detectors of one pair, and this copy shares that whole tail. Named
-            # as a change raster it would be pooled with the very raster it is a
-            # filtered view of — the merged log-ratio MAX-pooled with itself minus
-            # its disagreements — which is both meaningless and invisible.
+            # NOT "S1 change ..." like every analysis product, so this filtered
+            # view is never mistaken for the full raster it was cut from.
             dlabel = (f"{tg} MERGED agreeing only {NAME.get(mkey, mkey)} "
                       f"{dirs} {pre_d}→{post_d} {tail}")
             dpath = self._cd_export_float(dlabel, shown, gt, proj, tag_meta)
@@ -3600,10 +3762,9 @@ class SarTab(QWidget):
                             lg.orbit_tag(*(r["direction"] for r in results))))
             sub = lg.subgroup(merge_group, NAME.get(mkey, mkey))
             lg.add_to(clyr, sub)          # confidence underneath
-            # The full raster is LOADED but unticked. It has to be in the project
-            # or the Fusion tab cannot offer it at all — that tab builds its combos
-            # from the project's raster layers, not from the folder — but two
-            # near-identical heat maps drawn on top of each other is not a map.
+            # The full raster is LOADED but unticked: it is the unfiltered result,
+            # but two near-identical heat maps drawn on top of each other is not
+            # a map.
             node = lg.add_to(mlyr, sub)
             try:
                 node.setItemVisibilityChecked(False)
@@ -3613,8 +3774,7 @@ class SarTab(QWidget):
             self._cd_last_layers += [clyr, mlyr, dlyr]
             self._append_log(
                 f"  heat map shown: agreeing only ({n_hidden} disagreeing px "
-                f"hidden); the full raster is loaded unticked and is what the "
-                f"Fusion tab reads")
+                f"hidden); the full raster is loaded unticked beneath it")
             added += 1
         return added
 
@@ -3704,7 +3864,7 @@ class SarTab(QWidget):
         self.map_preview_btn.setEnabled((not on) and have)
         self.run_btn.setEnabled((not on) and have)
         self.cd_btn.setEnabled(
-            (not on) and self._nisar_cd_task is None
+            (not on)
             and bool(self._search_result and
                      self._search_result.get("pre") and
                      self._search_result.get("post")))
@@ -3726,14 +3886,13 @@ class SarTab(QWidget):
                 except RuntimeError:
                     pass
                 setattr(self, attr, None)
-        for reply in self._tif_replies + self._gallery_replies + self._cd_replies:
+        for reply in self._tif_replies + self._gallery_replies:
             try:
                 reply.abort()
             except RuntimeError:
                 pass
         self._tif_replies = []
         self._gallery_replies = []
-        self._cd_replies = []
         if self.task is not None:
             self.task.cancel()
         self._cancel_nisar(forget=True)

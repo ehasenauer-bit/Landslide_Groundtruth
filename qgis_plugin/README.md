@@ -79,12 +79,17 @@ Tests: `tests/run_all.sh` (QGIS 3.44 LTR), or
 3. Choose an **Imagery source** (Auto recommended; pick PlanetScope for small
    slides once Planet is authenticated).
 4. Tune what the search considers:
-   - **Cloud filter** (*off by default*) — with the box unticked there is **no**
-     cloud filtering: every scene in the window is listed, clouds and all, so you
-     can see the clouds and pick by eye. `eo:cloud_cover` is a scene-wide number
-     over a ~110 km granule, not your AOI, and per-pixel cloud masking still runs
-     afterwards — so a "90% cloudy" scene is regularly the clearest thing you have
-     over the epicentre. Tick the box (and set a %) only to thin a very long list.
+   - **Cloud filter** (*on by default, 50%*) — hides scenes whose cloud **over
+     your AOI** (the Cloud column, measured by OmniCloudMask) is above the value,
+     and reads further out in the window until each side lists enough dates. The
+     scene-wide `eo:cloud_cover` is not used: it covers a ~110 km granule, and at
+     low winter sun it counts clear snow as cloud. Untick the box to also list the
+     cloudier scenes on the dates nearest the event, so you can see the clouds and
+     pick by eye; unticking only adds rows. Each side lists the 12–24 dates
+     nearest the event (more for a longer window), every tile of each, and the
+     message bar and the Log say how many scenes the window held that aren't
+     listed, and why. Either way it only chooses which scenes are listed: a Run
+     downloads them as acquired, with no cloud masking.
    - **AOI overlap (match Planet Explorer)** (default on) — accept any PlanetScope
      scene overlapping the search box. Uncheck to require the scene to cover the
      exact epicentre (stricter; can miss the nearest scenes).

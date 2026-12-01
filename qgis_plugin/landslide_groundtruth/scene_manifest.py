@@ -1,27 +1,54 @@
-"""Every scene this project downloaded, as the rows of one CSV.
+"""The scenes behind an exported figure, as small tables someone else can search with.
 
-The exported 3D viewer carries this table behind its "Export scene CSV" button,
-so a figure that gets passed around still says which acquisitions it was built
-from. One row per downloaded scene, from every imagery tab, under the headings
-those tabs' scene tables use (Side, Date (UTC), Gap (d), Cloud, Coverage,
-Source, Radar, Orbit, Track, Sensor, Off-nadir°, Sun°, Strip cloud %, Scene ID).
+The exported 3D viewer carries these tables behind its "Export metadata CSV"
+button. They are written for a reader who has the figure but not this project
+(an analyst, or an agent at another organisation) and wants to fetch the same
+acquisitions again. So a row says only that: which event the scene was pulled
+for, before or after, when it was acquired, its id, and the archive + dataset
+that serve it. How each source was searched (centre, radius, dates, cloud limit)
+is said once per source, in the figure ZIPs' imagery_details.txt, not on every
+row. Nothing that only means something on this machine: no dock tab names, file
+names or viewer state.
+
+Ethan cut the tables to these six columns on 2026-11-18. Before that each table
+had 26-28: footprint bounds, the search repeated on every row, and fields the
+scene ID already spells out (mission, tile, orbit, frame).
+
+Which scenes: every scene the project used (Ethan, 2026-11-30; until then only
+the figure's before/after plus every SAR scene). That is everything each tab
+downloaded into the project's own folder, every streamed Maxar strip, and, for
+files outside that folder, the scenes behind the files the caller names: the
+figure's, every layer in the project, and the shared-folder SAR it found for
+this event. A change product (dNDSI, a SAR log-ratio) uses both its scenes.
+
+One CSV, rows grouped by mission (Sentinel-2, Landsat, PlanetScope, Maxar /
+WorldView, SAR Sentinel-1, SAR NISAR); the dataset column says which. (It was
+one CSV per mission in a ZIP until the columns became the same for all of them,
+2026-11-18.) A value the project never recorded reads "n/a".
 
 "Downloaded" is read from what each tab leaves in the project folder, not from
-the tables on screen: those are empty again after the project is reopened, and
-a re-search can list scenes that were never fetched.
+the tables on screen (empty again after a reopen):
 
   * Sentinel-2 / Landsat -- qgis_packages/<event>_metadata.json names the
-    scenes each Run composited; their table columns come from the tab's
-    search.json beside the project.
+    scenes each Run composited and the GeoTIFFs it wrote; search.json beside the
+    project has their metadata.
   * PlanetScope -- the rendered GeoTIFFs in planet/ are named for their scene
     (one scene -> its id; several -> a hash, resolved through render.json).
   * SAR -- one amplitude GeoTIFF per downloaded scene in sar/amplitude, named
-    radar_date_orbit_track; matched back to sar/search.json.
-  * Maxar -- streamed, never written to disk: the plugin passes those rows in
-    from its stream layers (see viewer3d_tab._maxar_scene_rows).
+    radar_date_orbit_track_pol; matched back to sar/search.json. The change
+    maps in sar/change name their scenes' dates and tracks (S1_change_log-ratio_
+    2026-07-28_to_2026-08-21_t160_VV_...): a project whose amplitudes are gone
+    (older ones never saved them, and the shared folder overwrites them) still
+    lists each dated scene, its id from the search when that search is its own.
+  * Maxar -- streamed, never written to disk: the plugin names the streamed
+    strips (viewer3d_tab._maxar_streams); their records come from the Maxar
+    tab's cached searches, gegd/<event>/search.json, else from the stream
+    layer's own properties. Their scene_id is the Maxar catalog ID, which other
+    archives know, not GEGD's own feature UUID.
 
-A scene whose search entry is gone (the tab was searched again since, over a
-different window) still gets a row, with what its file name says.
+A project from before results followed the project folder drapes files from
+the SHARED results folder, which mixes every event: there only the files the
+caller names count, and a search.json only when it names the same event.
 
 No QGIS imports, so it is testable on its own.
 """
@@ -33,29 +60,30 @@ import json
 import math
 import os
 import re
+from datetime import datetime, timedelta, timezone
 
-__all__ = ["COLUMNS", "TABS", "collect", "to_csv", "aoi_box", "coverage_pct"]
+__all__ = ["SECTIONS", "COLUMNS", "NA", "collect", "to_csv", "search_lines", "payload",
+           "aoi_box", "coverage_pct"]
 
-COLUMNS = (
-    "Event", "Tab", "Side", "Date (UTC)", "Gap (d)", "Cloud", "Coverage (% AOI)",
-    "Source", "Radar", "Orbit", "Track", "Sensor", "Off-nadir°", "Sun°",
-    "Strip cloud %", "Scene ID", "In 3D viewer", "File",
+NA = "n/a"          # the project never recorded it
+
+COLUMNS = ("event_id", "side", "acquired_utc", "scene_id", "archive", "dataset")
+
+# (key, title), in the order the tables are written.
+SECTIONS = (
+    ("sentinel2", "Sentinel-2"),
+    ("landsat", "Landsat"),
+    ("planetscope", "PlanetScope"),
+    ("maxar", "Maxar / WorldView"),
+    ("sar_sentinel1", "SAR - Sentinel-1"),
+    ("sar_nisar", "SAR - NISAR"),
 )
+_TITLES = dict(SECTIONS)
 
-# The dock's own tab titles, so a row says where to look for it.
-TAB_OPTICAL = "Sentinel-2 / Landsat"
-TAB_PLANET = "PlanetScope"
-TAB_MAXAR = "Maxar VHR (GEGD)"
-TAB_SAR = "SAR (Sentinel-1)"
-TABS = (TAB_OPTICAL, TAB_PLANET, TAB_MAXAR, TAB_SAR)     # the dock's order
-
-# Mirrors of dock.SNOW_UNRELIABLE_PCT and theme.CLOUD_SNOW_MARK (both import
-# Qt): an AOI this snowy reads its cloud % as a lower bound, and the
-# Sentinel-2 table marks that cell with the snowflake.
-SNOW_UNRELIABLE_PCT = 50.0
-CLOUD_SNOW_MARK = "❄"
-
-SENSOR_SOURCE = {"s2": "Sentinel-2", "landsat": "Landsat", "planet": "PlanetScope"}
+ARCHIVE_MPC = "Microsoft Planetary Computer"
+ARCHIVE_PLANET = "Planet Labs"
+ARCHIVE_GEGD = "NGA GEGD Pro"
+ARCHIVE_ASF = "NASA ASF DAAC"
 
 # <event>_<side>_<scene tag>_planet_<tone>[_toa].tif  (run_single._write_render_json)
 _PLANET_RE = re.compile(
@@ -64,7 +92,15 @@ _PLANET_RE = re.compile(
 _SAR_RE = re.compile(
     r"^(?P<tag>S1|NISAR)_(?P<date>\d{4}-\d{2}-\d{2}|undated)_(?P<orbit>[a-z]+)"
     r"_t(?P<track>\w+?)_(?P<pol>[A-Za-z]+)_(?P<res>[\d.]+)m\.tif$")
-_PLANET_ID_RE = re.compile(r"^(\d{8})_(\d{6})_")
+# A change map names its scenes: <S1|NISAR>_..._<pre date|Nxpre>_to_<post date>_t<track[+track]>_<pol>_...
+# (sar_tab._safe_name of the layer label, plus the settings tag). "3xpre" is a
+# multi-temporal stack whose pre scenes the name does not date.
+_SAR_CHANGE_RE = re.compile(
+    r"^(?P<tag>S1|NISAR)_.*?(?:\d+xpre|(?P<pre>\d{4}-\d{2}-\d{2}))_to_"
+    r"(?P<post>\d{4}-\d{2}-\d{2})_t(?P<tracks>[0-9+]+)_(?P<pol>[A-Za-z]+)_")
+_ORBIT_RE = re.compile(r"_(asce\+desc|asce|desc)_")
+_PLANET_ID_RE = re.compile(r"^(\d{8})_(\d{6})(?:_\d{2})?_([0-9a-f]{4})$")
+_LANDSAT_ID_RE = re.compile(r"^L[COTEM]\d{2}_")
 
 
 # ---------------------------------------------------------------- reading
@@ -82,6 +118,18 @@ def _norm(path):
     return os.path.normcase(os.path.abspath(path)) if path else ""
 
 
+def _in_folder(folder, path):
+    """A file path a run recorded in its own JSON, made absolute. A run started from
+    the command line with a relative --out writes 'out/interactive/qgis_packages/x.tif',
+    relative to wherever it ran; inside QGIS the working directory is '/', so _norm
+    resolved that to '/out/...' and the figure's file matched nothing (Knik-Barry,
+    2026-11-30). The file sits beside the JSON that lists it: read it there."""
+    path = str(path or "")
+    if not path or os.path.isabs(path):
+        return path
+    return os.path.join(folder, os.path.basename(path))
+
+
 def _search_index(search):
     """{scene id: (side, candidate)} over a tab's search.json."""
     out = {}
@@ -93,6 +141,7 @@ def _search_index(search):
 
 
 # ---------------------------------------------------------------- coverage
+# Only used to pick, of two frames of one SAR pass, the one that covers the AOI.
 
 def aoi_box(search):
     """(minx, miny, maxx, maxy) of a tab's search box in lon/lat, or None.
@@ -199,48 +248,76 @@ def coverage_pct(candidate, box):
 
 # ---------------------------------------------------------------- cells
 
-def _date(c):
-    return (c.get("date") or "")[:16].replace("T", " ")
+def _parse_time(text):
+    """An aware UTC datetime from an ISO-ish string (or a date), or None."""
+    s = str(text or "").strip()
+    if not s:
+        return None
+    s = s.replace("Z", "+00:00")
+    for cut in (s, s[:26], s[:19], s[:10]):
+        try:
+            d = datetime.fromisoformat(cut)
+        except ValueError:
+            continue
+        return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d.astimezone(timezone.utc)
+    return None
 
 
-def _gap(c):
-    return "" if c.get("gap_days") is None else str(c["gap_days"])
+def _acquired(text):
+    """'2026-09-13T20:40:41Z' -- or just the date when that is all there is."""
+    s = str(text or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return s
+    d = _parse_time(s)
+    return d.strftime("%Y-%m-%dT%H:%M:%SZ") if d is not None else NA
 
 
-def _cloud(c, snow_mark=True):
-    """The Cloud cell as the optical tables print it: AOI cloud, '~' for the
-    whole-scene fallback, the snowflake where snow makes it a lower bound."""
-    aoi = c.get("aoi_cloud_pct")
-    scene = c.get("cloud_pct")
-    if aoi is not None:
-        txt = f"{aoi:.0f}%"
-        snow = c.get("aoi_snow_pct")
-        if snow_mark and snow is not None and snow >= SNOW_UNRELIABLE_PCT:
-            txt = f"{CLOUD_SNOW_MARK} " + txt
-        return txt
-    if scene is not None:
-        return f"~{scene:.0f}%"
-    return ""
+def _side(side):
+    return {"pre": "before", "post": "after"}.get(side, NA)
 
 
-def _cover(c, box):
-    pct = coverage_pct(c, box)
-    return "" if pct is None else f"{pct:.0f}"
+def _search_line(lat, lon, radius, start, end, cloud=False, max_cloud=None):
+    """'within 15 km of 60.30452, -140.32928, 2026-07-28 to 2026-12-25 (UTC),
+    scenes up to 50% cloud' -- the parts that were recorded."""
+    parts = []
+    try:
+        parts.append(f"within {float(radius):g} km of {float(lat):.5f}, {float(lon):.5f}")
+    except (TypeError, ValueError):
+        pass
+    if start is not None and end is not None:
+        parts.append(f"{start:%Y-%m-%d} to {end:%Y-%m-%d} (UTC)")
+    if cloud:
+        try:
+            mc = float(max_cloud)
+            parts.append(f"scenes up to {mc:g}% cloud" if mc < 100 else "no cloud limit")
+        except (TypeError, ValueError):
+            parts.append("no cloud limit")
+    return ", ".join(parts) or NA
 
 
-def _row(**kv):
-    r = dict.fromkeys(COLUMNS, "")
-    r.update({k: ("" if v is None else v) for k, v in kv.items()})
+def _tab_search(search, cloud):
+    """The search line of one tab's search.json (event time -/+ pre/post days)."""
+    s = search or {}
+    p = s.get("params") or {}
+    t = _parse_time(s.get("datetime_utc"))
+    start = end = None
+    if t is not None:
+        try:
+            start = t - timedelta(days=float(p["pre_days"]))
+            end = t + timedelta(days=float(p["post_days"]))
+        except (KeyError, TypeError, ValueError):
+            start = end = None
+    return _search_line(s.get("lat"), s.get("lon"), p.get("radius_km"), start, end,
+                        cloud, p.get("max_cloud"))
+
+
+def _row(section, search_line, **kv):
+    """A row of COLUMNS, NA where empty; _section / _search ride along until written."""
+    r = dict.fromkeys(COLUMNS, NA)
+    r.update({k: (NA if v in (None, "") else str(v)) for k, v in kv.items() if k in r})
+    r["_section"] = section
+    r["_search"] = search_line
     return r
-
-
-def _id_date(scene_id):
-    """'YYYY-MM-DD HH:MM' out of a PlanetScope id, or ''."""
-    m = _PLANET_ID_RE.match(scene_id or "")
-    if not m:
-        return ""
-    d, t = m.groups()
-    return f"{d[:4]}-{d[4:6]}-{d[6:]} {t[:2]}:{t[2:4]}"
 
 
 # ---------------------------------------------------------------- per tab
@@ -254,51 +331,98 @@ def _matching(docs, event_id):
     return docs
 
 
-def _optical_rows(results_dir, event_id):
-    """Sentinel-2 / Landsat: each Run's composited scenes."""
+def _dirs(results_dir, sub, extra):
+    """(folder, own) to read one tab's files from: the project's own <sub>, then
+    each other folder the figure's files sit in (own=False)."""
+    own = os.path.join(results_dir, sub) if results_dir else ""
+    out, seen = [], set()
+    for d, is_own in [(own, True)] + [(e, False) for e in extra or ()]:
+        if d and _norm(d) not in seen and os.path.isdir(d):
+            seen.add(_norm(d))
+            out.append((d, is_own))
+    return out
+
+
+def _search_for(search, own, event):
+    """The search.json to describe `event`'s scenes with, or {} for none.
+
+    A folder other than the project's own is the SHARED results folder an older
+    project still drapes from, and its search.json is whichever event searched
+    there last -- trusted only when it names this event."""
+    if own or str((search or {}).get("event_id") or "") == str(event or ""):
+        return search or {}
+    return {}
+
+
+def _optical_rows(results_dir, event_id, extra=()):
+    """Sentinel-2 / Landsat: each Run's composited scenes.
+
+    extra: other qgis_packages folders the figure's files are in -- a project from
+    before results followed the project folder still drapes the Run it made in
+    the shared out/interactive, and its CSV used to come out empty."""
+    rows = []
+    for pkg, own in _dirs(results_dir, "qgis_packages", extra):
+        rows += _optical_pkg_rows(pkg, own, event_id)
+    return rows
+
+
+def _optical_pkg_rows(pkg, own, event_id):
     docs = []
-    for p in sorted(glob.glob(os.path.join(results_dir, "qgis_packages", "*_metadata.json"))):
+    for p in sorted(glob.glob(os.path.join(pkg, "*_metadata.json"))):
         d = _load_json(p)
         if d is not None:
             docs.append((p, d))
     if not docs:
         return []
-    search = _load_json(os.path.join(results_dir, "search.json")) or {}
-    index = _search_index(search)
-    box = aoi_box(search)
+    folder_search = _load_json(os.path.join(os.path.dirname(pkg), "search.json")) or {}
+    index = _search_index(folder_search)  # ids are unique: a hit is this scene, whoever searched
     rows = []
     for _path, meta in _matching(docs, event_id):
-        ev = str(meta.get("event_id") or "")
-        layers = [str(x) for x in meta.get("layers") or []]
+        search = _search_for(folder_search, own, meta.get("event_id"))
+        # no trusted search: the parts the Run itself recorded (no window, no limit)
+        line = (_tab_search(search, cloud=True) if search else
+                _search_line(meta.get("lat"), meta.get("lon"),
+                             meta.get("search_radius_km"), None, None))
+        ev = event_id or str(meta.get("event_id") or "")
+        layers = [_in_folder(pkg, x) for x in meta.get("layers") or []]
+        tifs = [f for f in layers if f.lower().endswith(".tif")]
+        # dNDSI / dBright / dNDVI: made from both sides, so either scene is used by it
+        both = [f for f in tifs if not re.search(r"_(pre|post)_", os.path.basename(f))]
         for side in ("pre", "post"):
             ids = [str(x) for x in meta.get(f"{side}_scenes") or []]
             dates = list(meta.get(f"{side}_dates") or [])
-            files = [f for f in layers if f"_{side}_" in os.path.basename(f)
-                     and f.lower().endswith(".tif")]
+            files = [f for f in tifs if f"_{side}_" in os.path.basename(f)] + both
             for i, sid in enumerate(ids):
                 hit = index.get(sid)
-                if hit is not None:
-                    c = hit[1]
-                    rows.append(_row(
-                        Event=ev, Tab=TAB_OPTICAL, Side=side, **{
-                            "Date (UTC)": _date(c), "Gap (d)": _gap(c),
-                            "Cloud": _cloud(c), "Coverage (% AOI)": _cover(c, box),
-                            "Source": c.get("source", ""), "Scene ID": sid},
-                        _files=files))
+                date = (hit[1].get("date") if hit else None) or (dates[i] if i < len(dates) else "")
+                if _LANDSAT_ID_RE.match(sid):
+                    landsat = True
+                elif sid.startswith("S2"):
+                    landsat = False
                 else:
-                    rows.append(_row(
-                        Event=ev, Tab=TAB_OPTICAL, Side=side, **{
-                            "Date (UTC)": dates[i] if i < len(dates) else "",
-                            "Source": SENSOR_SOURCE.get(meta.get("sensor"),
-                                                        meta.get("sensor") or ""),
-                            "Scene ID": sid},
-                        _files=files))
+                    landsat = meta.get("sensor") == "landsat"
+                row = _row("landsat" if landsat else "sentinel2", line,
+                           event_id=ev, side=_side(side),
+                           acquired_utc=_acquired(date) if date else NA, scene_id=sid,
+                           archive=ARCHIVE_MPC,
+                           dataset="landsat-c2-l2" if landsat else "sentinel-2-l2a")
+                row["_files"] = files
+                row["_own"] = own
+                rows.append(row)
     return rows
 
 
-def _planet_rows(results_dir, event_id):
-    """PlanetScope: one row per scene in each rendered GeoTIFF."""
-    pdir = os.path.join(results_dir, "planet")
+def _planet_rows(results_dir, event_id, extra=()):
+    """PlanetScope: one row per scene in each rendered GeoTIFF.
+
+    extra: other planet folders the figure's files are in (see _optical_rows)."""
+    rows = []
+    for pdir, own in _dirs(results_dir, "planet", extra):
+        rows += _planet_dir_rows(pdir, own, event_id)
+    return rows
+
+
+def _planet_dir_rows(pdir, own, event_id):
     found = []
     for p in sorted(glob.glob(os.path.join(pdir, "*.tif"))):
         m = _PLANET_RE.match(os.path.basename(p))
@@ -306,18 +430,24 @@ def _planet_rows(results_dir, event_id):
             found.append((p, m.group("event"), m.group("side"), m.group("tag")))
     if not found:
         return []
-    if event_id and any(ev == event_id for _, ev, _, _ in found):
+    if event_id and any(f[1] == event_id for f in found):
         found = [f for f in found if f[1] == event_id]
     search = _load_json(os.path.join(pdir, "search.json")) or {}
-    index = _search_index(search)
-    box = aoi_box(search)
+    index = _search_index(search)       # ids are unique: a hit is this scene, whoever searched
+    lines = {}                          # file's event -> its search line
+
+    def line_for(ev):
+        if ev not in lines:
+            s = _search_for(search, own, ev)
+            lines[ev] = _tab_search(s, cloud=True) if s else NA
+        return lines[ev]
     render = _load_json(os.path.join(pdir, "render.json")) or {}
     rscenes = render.get("scenes") or {}
     by_scene = {}                       # (side, id) -> row; a re-tone is the same scene
     for path, ev, side, tag in found:
         if tag in index:
             ids = [tag]
-        elif _norm(render.get(side)) == _norm(path) and rscenes.get(side):
+        elif _norm(_in_folder(pdir, render.get(side))) == _norm(path) and rscenes.get(side):
             ids = [str(x) for x in rscenes[side]]
         else:
             ids = [tag]                 # a hashed multi-scene name render.json no longer knows
@@ -327,124 +457,274 @@ def _planet_rows(results_dir, event_id):
                 by_scene[key]["_files"].append(path)
                 continue
             hit = index.get(sid)
-            if hit is not None:
-                c = hit[1]
-                row = _row(Event=ev, Tab=TAB_PLANET, Side=side, **{
-                    "Date (UTC)": _date(c), "Gap (d)": _gap(c),
-                    "Cloud": _cloud(c, snow_mark=False),
-                    "Coverage (% AOI)": _cover(c, box),
-                    "Source": c.get("source") or "PlanetScope", "Scene ID": sid})
-            else:
-                row = _row(Event=ev, Tab=TAB_PLANET, Side=side, **{
-                    "Date (UTC)": _id_date(sid), "Source": "PlanetScope",
-                    "Scene ID": sid})
+            date = hit[1].get("date") if hit else None
+            m = _PLANET_ID_RE.match(sid)
+            if not date and m:
+                d, t = m.group(1), m.group(2)
+                date = f"{d[:4]}-{d[4:6]}-{d[6:]}T{t[:2]}:{t[2:4]}:{t[4:]}"
+            row = _row("planetscope", line_for(ev), event_id=event_id or ev, side=_side(side),
+                       acquired_utc=_acquired(date) if date else NA, scene_id=sid,
+                       archive=ARCHIVE_PLANET, dataset="PSScene")
             row["_files"] = [path]
+            row["_own"] = own
             by_scene[key] = row
     return list(by_scene.values())
 
 
-def _sar_rows(results_dir, event_id):
-    """SAR: one row per saved amplitude GeoTIFF (one scene each)."""
-    sdir = os.path.join(results_dir, "sar")
-    files = []
+def _event_day(event_id):
+    """'2026-08-09' from a Detection event ID (YYYYMMDD_HHMM, the origin time), or ""."""
+    m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})_\d{4}", str(event_id or ""))
+    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else ""
+
+
+def _sar_rows(results_dir, event_id, extra=()):
+    """SAR: one row per saved amplitude GeoTIFF (one scene each), and one per
+    dated scene a change map names.
+
+    extra: other sar folders the caller's files are in (the shared one, for a
+    project from before results followed the project folder)."""
+    rows = []
+    for sdir, own in _dirs(results_dir, "sar", extra):
+        rows += _sar_dir_rows(sdir, own, event_id)
+    return rows
+
+
+def _sar_dir_rows(sdir, own, event_id):
+    amps, changes = [], []
     for p in sorted(glob.glob(os.path.join(sdir, "amplitude", "*.tif"))):
         m = _SAR_RE.match(os.path.basename(p))
         if m:
-            files.append((p, m))
-    if not files:
+            amps.append((p, m))
+    for p in sorted(glob.glob(os.path.join(sdir, "change", "*.tif"))):
+        m = _SAR_CHANGE_RE.match(os.path.basename(p))
+        if m:
+            changes.append((p, m))
+    if not amps and not changes:
         return []
-    search = _load_json(os.path.join(sdir, "search.json")) or {}
+    # A project's own sar/ holds its files only and they carry no event id, so
+    # the loaded detection names them; the search's own id is often a datetime
+    # one from before the detection was loaded. A shared sar/search.json is
+    # whichever event searched there last: trusted only when it names this one.
+    search = _search_for(_load_json(os.path.join(sdir, "search.json")) or {}, own, event_id)
     box = aoi_box(search)
-    # sar/ holds this project's files only and they carry no event id, so the
-    # loaded detection names them; the search's own id is often a datetime one
-    # from before the detection was loaded.
     ev = str(event_id or search.get("event_id") or "")
-    event_day = str(search.get("datetime_utc") or "")[:10]
+    event_day = str(search.get("datetime_utc") or "")[:10] or _event_day(event_id)
+    line = _tab_search(search, cloud=False)
     cands = [(side, c) for side in ("pre", "post")
              for c in search.get(side) or [] if isinstance(c, dict)]
-    rows = []
-    for path, m in files:
-        tag, date, orbit, track = (m.group("tag"), m.group("date"),
-                                   m.group("orbit"), m.group("track"))
-        radar = "NISAR L" if tag == "NISAR" else "S1 C"
-        hits = []
-        for side, c in cands:
-            is_nisar = c.get("source") == "NISAR"
-            if ((tag == "NISAR") == is_nisar
-                    and (c.get("date") or "")[:10] == date
-                    and (c.get("orbit_state") or "")[:4] == orbit
-                    and str(c.get("relative_orbit")) == track):
-                hits.append((side, c))
-        if hits:
-            # Two frames of one pass can both match; the file is clipped to the
-            # AOI, so it is the one that covers it.
-            side, c = max(hits, key=lambda h: coverage_pct(h[1], box) or 0.0)
-            cov = coverage_pct(c, box)
-            row = _row(Event=ev, Tab=TAB_SAR, Side=side, **{
-                "Date (UTC)": _date(c), "Gap (d)": _gap(c),
-                "Coverage (% AOI)": "—" if not cov else f"{cov:.0f}",
-                "Source": c.get("source", ""), "Radar": radar,
-                "Orbit": (c.get("orbit_state") or "")[:4],
-                "Track": "" if c.get("relative_orbit") is None else str(c["relative_orbit"]),
-                "Scene ID": c.get("id", "")})
+
+    def find(tag, date, orbit, tracks):
+        hits = [(side, c) for side, c in cands
+                if (tag == "NISAR") == (c.get("source") == "NISAR")
+                and (c.get("date") or "")[:10] == date
+                and (not orbit or (c.get("orbit_state") or "")[:4] == orbit)
+                and str(c.get("relative_orbit")) in tracks]
+        if not hits:
+            return "", {}
+        # Two frames of one pass can both match; the file is clipped to the
+        # AOI, so it is the one that covers it.
+        return max(hits, key=lambda h: coverage_pct(h[1], box) or 0.0)
+
+    def row(tag, side, when, c, path):
+        common = dict(event_id=ev, side=_side(side),
+                      acquired_utc=_acquired(when) if when else NA, scene_id=c.get("id"))
+        if tag == "NISAR":
+            r = _row("sar_nisar", line, archive=ARCHIVE_ASF,
+                     dataset=c.get("collection") or "NISAR_L2_GCOV", **common)
         else:
+            r = _row("sar_sentinel1", line, archive=ARCHIVE_MPC,
+                     dataset="sentinel-1-rtc", **common)
+        r["_files"] = [path]
+        r["_own"] = own
+        return r
+
+    rows = []
+    for path, m in amps:
+        tag, date, orbit, track = (m.group("tag"), m.group("date"), m.group("orbit"),
+                                   m.group("track"))
+        side, c = find(tag, date, orbit, {track})
+        if not c:
             side = ""
             if event_day and date != "undated":
                 side = "pre" if date < event_day else ("post" if date > event_day else "")
-            row = _row(Event=ev, Tab=TAB_SAR, Side=side, **{
-                "Date (UTC)": "" if date == "undated" else date,
-                "Source": "NISAR" if tag == "NISAR" else "Sentinel-1",
-                "Radar": radar, "Orbit": orbit, "Track": track})
-        row["_files"] = [path]
+        rows.append(row(tag, side, c.get("date") or ("" if date == "undated" else date),
+                        c, path))
+    for path, m in changes:
+        tag, tracks = m.group("tag"), set(m.group("tracks").split("+"))
+        om = _ORBIT_RE.search(os.path.basename(path))
+        orbit = om.group(1) if om and "+" not in om.group(1) else ""
+        for side in ("pre", "post"):
+            date = m.group(side)
+            if not date:                # '3xpre': the name does not date its pre scenes
+                continue
+            _s, c = find(tag, date, orbit, tracks)
+            rows.append(row(tag, side, c.get("date") or date, c, path))
+    return rows
+
+
+def _gegd_index(results_dir):
+    """{featureId: (feature, search doc)} over every cached Maxar search."""
+    out = {}
+    docs = []
+    for p in glob.glob(os.path.join(results_dir, "gegd", "*", "search.json")):
+        d = _load_json(p)
+        if d is not None and d.get("format") == "landslide-gegd-search":
+            docs.append(d)
+    docs.sort(key=lambda d: str(d.get("searched_utc") or ""))      # newest wins
+    for d in docs:
+        for f in d.get("features") or []:
+            if not isinstance(f, dict):
+                continue
+            props = f.get("properties") or {}
+            fid = str(props.get("featureId") or f.get("id") or "").strip()
+            if fid:
+                out[fid] = (f, d)
+    return out
+
+
+def _maxar_rows(results_dir, event_id, streams):
+    """Maxar: one row per streamed strip, its record from the cached search."""
+    if not streams:
+        return []
+    index = _gegd_index(results_dir) if results_dir and os.path.isdir(results_dir) else {}
+    rows = []
+    for s in streams:
+        fid = str(s.get("fid") or "")
+        if not fid:
+            continue
+        feat, doc = index.get(fid, (None, None))
+        lp = s.get("props") or {}
+        if feat is not None:
+            p = feat.get("properties") or {}
+            line = _search_line(doc.get("lat"), doc.get("lon"), doc.get("radius_km"),
+                                _parse_time(doc.get("t0")), _parse_time(doc.get("t1")))
+            row = _row("maxar", line, event_id=event_id or doc.get("event_id"),
+                       side=_side(s.get("side")),
+                       acquired_utc=_acquired(p.get("acquisitionDate")),
+                       scene_id=p.get("legacyIdentifier") or lp.get("catalog_id") or fid,
+                       archive=ARCHIVE_GEGD, dataset="Maxar:FinishedFeature")
+        else:                           # the search is gone: what the layer remembers
+            row = _row("maxar", NA, event_id=event_id or lp.get("event_id"),
+                       side=_side(s.get("side")),
+                       acquired_utc=_acquired(lp.get("acq_utc")) if lp.get("acq_utc") else NA,
+                       scene_id=lp.get("catalog_id") or fid,
+                       archive=ARCHIVE_GEGD, dataset="Maxar:FinishedFeature")
+        row["_in_figure"] = bool(s.get("in_figure"))
         rows.append(row)
     return rows
 
 
 # ---------------------------------------------------------------- together
 
-def collect(results_dir, event_id="", viewer=None, extra=()):
-    """Every downloaded scene in `results_dir`, as dicts keyed by COLUMNS.
+def collect(results_dir, event_id="", viewer=None, maxar=(), layers=None):
+    """{section key: [rows]} in SECTIONS order; tables with no rows are left out.
 
-    viewer: {"Before": [paths], "After": [paths]} -- the files draped in the 3D
-    viewer, which fill the "In 3D viewer" column. extra: rows built elsewhere
-    (Maxar streams), dicts keyed by COLUMNS, appended under their own Tab.
-    Sorted by tab, then pre before post, then date."""
-    viewer = viewer or {}
-    where = {}
-    for label in ("Before", "After"):
-        for p in viewer.get(label) or []:
-            where.setdefault(_norm(p), []).append(label)
+    Each row is COLUMNS plus "_search", the line saying how its source was
+    searched (for search_lines; to_csv leaves it out of the CSV).
+
+    Every scene the project used is a row: all that each tab downloaded into
+    results_dir (the project's own folder), every strip in `maxar`, and the
+    scenes behind the files in `viewer` and `layers` wherever they are.
+    viewer: {"Before": [paths], "After": [paths]} -- the files draped in the
+    figure. layers: every other file the project uses (each layer's, and the
+    shared-folder SAR found for this event). A file outside results_dir is
+    read only when named here: the shared folder mixes every event.
+    maxar: the streamed strips, [{"fid", "side", "in_figure", "props"}] (props:
+    the layer's landslide/gegd_* values -- event_id, acq_utc, catalog_id -- the
+    fallback when no cached search knows the strip). event_id: stamped on every
+    row (the loaded Detection's), whatever id a file was written under.
+    Rows sort before -> after, then by acquisition time."""
+    named = [p for label in ("Before", "After") for p in (viewer or {}).get(label) or [] if p]
+    named += [p for p in layers or () if p]
+    used = {_norm(p) for p in named}
+    extra = {"qgis_packages": [], "planet": [], "sar": []}   # folders those files are in
+    for p in named:
+        d = os.path.dirname(p)
+        if os.path.basename(d) in ("qgis_packages", "planet"):
+            extra[os.path.basename(d)].append(d)
+        elif (os.path.basename(d) in ("amplitude", "change")
+              and os.path.basename(os.path.dirname(d)) == "sar"):
+            extra["sar"].append(os.path.dirname(d))
+    if not (results_dir and os.path.isdir(results_dir)):
+        results_dir = ""
     rows = []
-    if results_dir and os.path.isdir(results_dir):
-        for build in (_optical_rows, _planet_rows, _sar_rows):
-            try:
-                rows += build(results_dir, event_id or "")
-            except Exception:           # one tab's odd file never costs the others
-                continue
+    for build, more in ((_optical_rows, extra["qgis_packages"]),
+                        (_planet_rows, extra["planet"]), (_sar_rows, extra["sar"])):
+        try:
+            rows += build(results_dir, event_id or "", more)
+        except Exception:               # one tab's odd file never costs the others
+            continue
+    try:
+        rows += _maxar_rows(results_dir, event_id or "", maxar)
+    except Exception:
+        pass
+    out = {key: [] for key, _t in SECTIONS}
+    seen = set()
     for r in rows:
-        files = r.pop("_files", []) or []
-        labels = []
-        for f in files:
-            for lab in where.get(_norm(f), []):
-                if lab not in labels:
-                    labels.append(lab)
-        r["In 3D viewer"] = " + ".join(labels)
-        r["File"] = "; ".join(sorted({os.path.basename(f) for f in files}))
-    for e in extra or ():
-        rows.append(_row(**{k: e.get(k, "") for k in COLUMNS}))
-    order = {t: i for i, t in enumerate(TABS)}
-    rows.sort(key=lambda r: (order.get(r["Tab"], len(order)),
-                             0 if r["Side"] == "pre" else 1 if r["Side"] == "post" else 2,
-                             r["Date (UTC)"], r["Scene ID"]))
-    return rows
+        sec = r.pop("_section")
+        files = r.pop("_files", None)
+        r.pop("_in_figure", None)       # every streamed strip is in the project
+        if not r.pop("_own", True) and not any(_norm(f) in used for f in files or []):
+            continue                    # another event's file in the shared folder
+        key = (sec, r["side"], r["scene_id"]) if r["scene_id"] != NA else None
+        if key is not None:
+            if key in seen:             # one scene in two runs' composites
+                continue
+            seen.add(key)
+        out[sec].append(r)
+    for sec in ("sar_sentinel1", "sar_nisar"):
+        # Several change maps name one scene, and its amplitude may be there too:
+        # an undated-id row says no more than the date, so one per side and day,
+        # and none where a row with the scene's id has that day.
+        known = {(r["side"], r["acquired_utc"][:10]) for r in out[sec] if r["scene_id"] != NA}
+        keep, had = [], set()
+        for r in out[sec]:
+            if r["scene_id"] == NA:
+                k = (r["side"], r["acquired_utc"][:10])
+                if k in known or k in had:
+                    continue
+                had.add(k)
+            keep.append(r)
+        out[sec] = keep
+    order = {"before": 0, "after": 1}
+    for sec in out:
+        out[sec].sort(key=lambda r: (order.get(r["side"], 2), r["acquired_utc"], r["scene_id"]))
+    return {k: v for k, v in out.items() if v}
 
 
-def to_csv(rows):
-    """CSV text (header + rows), Excel-safe quoting. No BOM: the viewer adds it
-    when it saves the file, where Excel needs it to read ❄ and ° as UTF-8."""
+def count(sections):
+    return sum(len(v) for v in sections.values())
+
+
+def to_csv(sections):
+    """One CSV text: COLUMNS, then every row, grouped by mission in SECTIONS
+    order (before -> after inside each). No BOM: the viewer adds it when it
+    saves the file, for Excel."""
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\r\n")
     w.writerow(COLUMNS)
-    for r in rows:
-        w.writerow([r.get(k, "") for k in COLUMNS])
+    for key, _t in SECTIONS:
+        for r in sections.get(key, []):
+            w.writerow([r.get(c, NA) for c in COLUMNS])
     return buf.getvalue()
+
+
+def search_lines(sections):
+    """['Sentinel-2: within 15 km of ..., 2026-07-28 to 2026-12-25 (UTC), ...'],
+    one per source searched, for imagery_details.txt."""
+    out = []
+    for key, title in SECTIONS:
+        for line in dict.fromkeys(r.get("_search") or NA for r in sections.get(key, [])):
+            note = "; scene_id in the CSV is the Maxar catalog ID" if key == "maxar" else ""
+            out.append(f"{title}: {line}{note}")
+    return out
+
+
+def payload(sections, event_id):
+    """The viewer's scene_csv config: {"name" (<event_id>_remote_sensing.csv, the
+    file the button saves; the Detection's event ID is YYYYMMDD_HHMM), "csv", "n"
+    (scenes), "tables" (the missions in it), "searches" (for imagery_details.txt)}."""
+    stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(event_id or "")).strip("._") or "event"
+    return {"name": stem + "_remote_sensing.csv", "csv": to_csv(sections), "n": count(sections),
+            "tables": [t for k, t in SECTIONS if k in sections],
+            "searches": search_lines(sections)}

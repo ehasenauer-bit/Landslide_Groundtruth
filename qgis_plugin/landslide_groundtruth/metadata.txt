@@ -2,25 +2,64 @@
 name=Landslide Ground-Truthing
 qgisMinimumVersion=3.44
 qgisMaximumVersion=4.99
-description=Ground-truth a seismically detected landslide: pre/post Sentinel-2, Landsat, PlanetScope, Maxar and SAR imagery, optical+SAR change fusion, a 3D terrain viewer and scar-to-volume estimates.
-about=Enter a landslide detection (origin time and epicentre) once, then search and compare pre- and post-event imagery from Sentinel-2, Landsat, PlanetScope, Maxar VHR (GEGD Pro) and Sentinel-1/NISAR radar; fuse optical and radar change into one landslide score; read the scar against the terrain in 3D (ArcticDEM or your own DEM); and turn the outline you digitize into a volume (Larsen et al. 2010 area-volume scaling). "Try an example" in the Detection box loads a real event to start from.
+description=Ground-truth a seismically detected landslide: pre/post Sentinel-2, Landsat, PlanetScope, Maxar and SAR imagery, a 3D terrain viewer and scar-to-volume estimates.
+about=Enter a landslide detection (origin time and epicentre) once, then search and compare pre- and post-event imagery from Sentinel-2, Landsat, PlanetScope, Maxar VHR (GEGD Pro) and Sentinel-1/NISAR radar; read the scar against the terrain in 3D (ArcticDEM or your own DEM); and turn the outline you digitize into a volume (Larsen et al. 2010 area-volume scaling). "Try an example" in the Detection box loads a real event to start from.
 
-    SETUP: the imagery searches run in a separate Python that the plugin installs itself the first time - click "Install imagery tools" at the top of the panel (about 300 MB to download, 1 GB on disk; nothing is installed into QGIS). It downloads uv (Astral, MIT/Apache-2.0) from PyPI, a standalone Python 3.12 and a pinned, hash-checked package set including PyTorch (for the snow-robust cloud mask) into your user data folder; "Remove" deletes all of it. Volume, Fusion and Maxar VHR work without it.
+    SETUP: the imagery searches run in a separate Python that the plugin installs itself the first time - click "Install imagery tools" at the top of the panel (about 300 MB to download, 1 GB on disk; nothing is installed into QGIS). It downloads uv (Astral, MIT/Apache-2.0) from PyPI, a standalone Python 3.12 and a pinned, hash-checked package set including PyTorch (for the snow-robust cloud mask) into your user data folder; "Remove" deletes all of it. Volume and Maxar VHR work without it.
 
-    ACCOUNTS: Sentinel-2, Landsat, Sentinel-1 and ArcticDEM need none. PlanetScope needs a Planet account (paid). Maxar VHR needs a GEGD Pro API key (US government users). NISAR and the RGI glacier outlines need a free NASA Earthdata login.
+    ACCOUNTS: Sentinel-2, Landsat, Sentinel-1 and ArcticDEM need none. PlanetScope needs a Planet account (paid). Maxar VHR needs a GEGD Pro API key (US government users). NISAR needs a free NASA Earthdata login.
 
-    COVERAGE: built for Alaska (glacier outlines and DEM fetch); the optical and radar searches work worldwide.
+    COVERAGE: built for Alaska (DEM fetch); the optical and radar searches work worldwide.
 
     PLATFORMS: tested on macOS with QGIS 3.44 and 4.2. Windows and Linux are expected to work but are untested - please report problems on the issue tracker.
 
     License: GPL-2.0-or-later.
-version=1.0.1
+version=1.0.2
 author=Ethan Hasenauer
 email=ehasenauer@alaska.edu
 homepage=https://github.com/ehasenauer-bit/Landslide_Groundtruth#readme
 repository=https://github.com/ehasenauer-bit/Landslide_Groundtruth
 tracker=https://github.com/ehasenauer-bit/Landslide_Groundtruth/issues
-changelog=1.0.1 - Faster scene search; seismic offset in the 3D viewer.
+changelog=1.0.2 - Every tab laid out in work order with one ? Help; searches no longer skip the event day or hide scenes; SAR change map from full-detail scenes; Maxar streams and Planet previews only inside the search box; Mark a spot; the Fusion tab is gone.
+    * Every tab: boxes are tinted by workflow step (setup, inputs, options, results, advanced) and sit in the order you work. One ? Help switch shows or hides the explanations on every tab. Galleries and scene previews are collapsible and start closed.
+    * The search radius sits in each imagery tab's event box, with the location and time.
+    * The Detection box's Event ID is now the origin time in UTC to the minute, e.g. 20260824_1454, and can't be typed over. It replaces typed IDs and the AK2026-0824 style default; a project saved with a typed ID opens with the new one, and its earlier runs still load.
+    * Every imagery search: the before and after windows now meet at the event time. Before, the before window ended the day before the event and the after window started the day after, so a scene from the event day itself was never found in Sentinel-2, Landsat, Sentinel-1 or the DEM search, and PlanetScope missed a day either side of it.
+    * Mark a spot (Sentinel-2 tab): type coordinates or use Pick on map to drop a red X (don't look here) or a blue circle (come back here) into map_marks.gpkg in the project folder. Show notes opens their table.
+    * Sentinel-2 and PlanetScope tables: Cloud is coloured green 0-10 %, amber 11-50 %, red above; Coverage green from 75 %, amber 45-74 %, red below.
+    * SAR: Compute change map uses only scenes rendered with Run (full detail), reading the data that Run saved in the project folder, so it downloads nothing and a scene is never fetched twice.
+    * SAR: full-detail layers go in an "amplitude full" folder and stay on the map; quick previews go in "amplitude preview" and replace only the previous preview.
+    * SAR: change detection ticks Log-ratio alone by default (was texture + brightness). Projects saved earlier keep their ticks.
+    * Fixed: SAR Compute change map could pick NISAR, and stop, when only the Sentinel-1 pair had been Run in full detail.
+    * Fixed: after a SAR change map with the layover fade, every NISAR read for the rest of the QGIS session failed with "no answer from ASF at all" while Sentinel-1 kept working.
+    * The "SAR (Sentinel-1)" tab is now called "SAR", since it searches NISAR too.
+    * PlanetScope: HDR is now "highlights only": Planet's own linear look below the knee and a shoulder fitted to the scene's bright tail, with no shadow lift. Full-detail renders default to HDR with no S-curve, auto-stretch or dBrightness, from raw TOA (settings you already saved are kept).
+    * PlanetScope: the tab looks like the others. Recall, Re-tone, Resume, Zoom and the cached-orders picker sit in the Search window box.
+    * PlanetScope: scenes your Planet account can't download yet (often the month after an event) are listed instead of left out, marked "preview only". Their tile previews stream; Render detail skips them and orders the best scene it can download.
+    * PlanetScope: the list shows the 35 best-ranked scenes per side (was 60) and says how many each side left out. Scenes with no cloud cover recorded are no longer dropped.
+    * PlanetScope: tile previews are clipped to the search box, as Maxar streams are, so QGIS no longer fetches Planet tiles for the whole screen.
+    * PlanetScope: an order that Planet finishes only in part downloads the scenes it delivered instead of discarding that side. The cached-orders picker also lists paid orders that overlap the search box without covering the epicentre, marked "misses epicentre".
+    * Maxar VHR: Search no longer streams the recommended before/after pair by itself. It is ticked in the Pick column, and no tile is fetched until you press Stream picks.
+    * Maxar VHR: streams are clipped to the search box, so QGIS no longer fetches tiles for the whole screen when you zoom out or pan away.
+    * Maxar VHR: strip footprints and the search circle are off by default; tick "Show strip footprints and search circle on map" to draw them and untick it to remove them, as on the Sentinel-2 and PlanetScope tabs.
+    * Maxar VHR: the AOI cover column sits right after the date.
+    * Maxar VHR: the Flip before/after button is gone. To compare, switch the after strip off in the Layers panel.
+    * The figure details for the 3D viewer's exports are edited on the Volume tab, where the numbers come from.
+    * Volume tab: the outlines New makes are now GeoPackages, one .gpkg per outline with its colours stored inside it, and Draw centerline saves its line as landslide_centerlines.gpkg (it was a temporary layer, lost when QGIS closed). Both go in a gpkg_files folder in the project folder. Outlines made before stay where they are, and a project that already has a centerline layer keeps adding to it.
+    * Sentinel-2 / Landsat: "Hide scenes cloudier than" now judges the cloud over your search area (the Cloud column), not the whole scene's cloud cover, which at low winter sun counts clear snow as cloud and hid every November scene at Iliamna. The search reads further back until each side's list is full, so a cloudy season makes it slower; the log says how many scenes were hidden.
+    * Sentinel-2 / Landsat: each side of the search lists the 12-24 dates nearest the event, with every tile of each date. It used to count tiles, and one date is 2-3 tiles, so 12 rows were only 4-6 dates. The message bar and the log say how many scenes in the window are not listed and why (too cloudy, or farther from the event than the list reaches); a side that filled used to drop the rest of its window without a word. Unticking "Hide scenes cloudier than" adds the cloudier scenes nearest the event and keeps every clear one the filter finds (it used to drop those). A search that fails says so instead of "Found 0".
+    * Candidate scene tables on the Sentinel-2, PlanetScope, SAR and Maxar tabs are only as tall as the scenes found, with no blank space under the last row.
+    * 3D viewer exports (map figure, 3D figure and the live view): the centerline is drawn under the total-area outline, and the source-area outline on top of both. In 3D the centerline now shows its black core with a thin white edge; before, it could come out solid white.
+    * "Seismic offset" is now called "Location error" in the figure details and the exported figures. In the Volume tab's CSV the column offset_from_det_km is now location_error_km (same number: Detection lat/lon to the source scar's centre).
+    * 3D viewer: overlay lines are drawn at set widths that scale with the picture (outlines about 2.6 px, centerlines about 2 px with a white edge, at figure size), so the figure, the orbit GIF and the live view match. The 3D figure no longer has a north arrow; the map figure keeps its own.
+    * 3D viewer: the centerline stays on the terrain along its whole length; between its points it used to dip under convex slopes and vanish in stretches.
+    * The "AFTER + overlays" picture in each figure ZIP (after_overlays.png, map_after_overlays.png) has its own key: Landslide scars, Source Area, Centerline and any other overlay. It sits in an empty corner, or in a column beside the map when the picture has none. The slide keeps its Overlays legend.
+    * 3D viewer: Export metadata CSV is written for someone outside the project and lists every scene the project used, in one file named after the Event ID, e.g. 20260824_1454_remote_sensing.csv, grouped by mission (Sentinel-2, Landsat, PlanetScope, Maxar / WorldView, SAR Sentinel-1, SAR NISAR). That is everything the tabs downloaded into the project folder, every streamed Maxar strip, and the scenes behind the figure's files and the project's layers. A change product (dNDSI, a SAR change map) counts both its scenes, so SAR scenes are listed even when only the change map is left. Each row has six columns: event_id, before / after, acquisition time, scene ID (the catalog ID for Maxar) and the archive and dataset to find it in. Tab, In 3D viewer and File are gone.
+    * Fixed: the metadata CSV came out empty, with its button greyed out, for a project made before results followed the project folder and for a run started from the command line.
+    * Fixed: two events in the same UTM zone could share one terrain file, so fetching terrain for one overwrote the other's and its 3D figure came out black. Terrain files now carry the place in their name, and the export stops, and the 3D view warns, when the ticked imagery misses the terrain.
+    * 3D viewer: both figure ZIPs include imagery_details.txt: the figure's Details (imagery, terrain, area, centerline, volume, location error, dates) as text, and how each source in the metadata CSV was searched.
+    * The Fusion tab is gone, with its RGI glacier-outline download. The SAR tab still writes the same change rasters, and a merged asc + desc map still loads its full raster unticked beneath the agreeing-only heat map. Settings a project saved for the Fusion tab are ignored.
+    1.0.1 - Faster scene search; seismic offset in the 3D viewer.
     * The Sentinel-2 / Landsat scene search is several times faster (about 20 s where it took 1 to 8 minutes on a slow link): the cloud check now reads each scene through Planetary Computer's data API instead of downloading image tiles.
     * Fixed: the cloud % of a scene that only clips the edge of the search box could read far too low.
     * The 3D viewer's figure details, and the exported figures, show how far and which way the landslide's centre lies from the detection's epicentre, e.g. "2.31 km SW of seismic location".
