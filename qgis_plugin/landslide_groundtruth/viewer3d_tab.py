@@ -2323,9 +2323,16 @@ class Viewer3DTab(QWidget):
         }
         # For imagery_details.txt in the figure ZIPs (index_meta is lifted out of the payload).
         cfg["event_id"] = cfg["index_meta"]["event"]
-        # The figure's scenes plus every SAR scene, for the page's "Export metadata
-        # CSV" button. Read at export time, so the page keeps it offline.
-        csv_cfg = self._scene_csv(before, after)
+        # Every scene the project used, for the page's "Export metadata CSV"
+        # button. Read at export time, so the page keeps it offline. The figure's
+        # centre picks out this event's SAR in a shared results folder.
+        try:
+            c = QgsCoordinateTransform(scene_crs, QgsCoordinateReferenceSystem("EPSG:4326"),
+                                       QgsProject.instance()).transform(extent.center())
+            where = (c.x(), c.y())
+        except Exception:
+            where = None
+        csv_cfg = self._scene_csv(before, after, where)
         if csv_cfg:
             cfg["scene_csv"] = csv_cfg
         return w3d.build_viewer_html(cfg)
@@ -2374,12 +2381,14 @@ class Viewer3DTab(QWidget):
         except (AttributeError, RuntimeError):
             return ""
 
-    def _scene_csv(self, before, after):
-        """The page's scene tables (see scene_manifest.payload): the figure's
-        scenes plus every downloaded SAR scene, in one CSV for a reader outside
-        this project, named <Event ID>_remote_sensing.csv, and how each source
-        was searched (for imagery_details.txt). None on any failure -- the viewer
-        still exports, just with its CSV button greyed out."""
+    def _scene_csv(self, before, after, where=None):
+        """The page's scene tables (see scene_manifest.payload): every scene the
+        project used -- the figure's, every layer's, everything the tabs
+        downloaded, SAR included -- in one CSV for a reader outside this project,
+        named <Event ID>_remote_sensing.csv, and how each source was searched
+        (for imagery_details.txt). where: (lon, lat) of the figure's centre, for
+        an older project's SAR in the shared folder (see _used_files). None on any
+        failure -- the viewer still exports, just with its CSV button greyed out."""
         from . import scene_manifest as sm
         try:
             det = getattr(self.dock, "detection", None)
@@ -2390,7 +2399,8 @@ class Viewer3DTab(QWidget):
 
             sections = sm.collect(self.dock.results_dir(), event_id,
                                   viewer={"Before": paths(before), "After": paths(after)},
-                                  maxar=self._maxar_streams(before, after))
+                                  maxar=self._maxar_streams(before, after),
+                                  layers=self._used_files(before, after, where))
             cfg = sm.payload(sections, self._csv_event_id(event_id))
         except Exception as e:
             self._log(f"Metadata CSV skipped ({type(e).__name__}: {e}).")
@@ -2398,10 +2408,110 @@ class Viewer3DTab(QWidget):
         if cfg["n"]:
             self._log(f"Metadata CSV: {cfg['n']} scene(s) — {', '.join(cfg['tables'])}.")
         else:
-            self._log("Metadata CSV: none of the figure's layers is a downloaded scene and "
-                      f"there is no SAR in {self.dock.results_dir()} — the page's CSV "
-                      "button is greyed out.")
+            self._log("Metadata CSV: no layer in this project is a downloaded scene and "
+                      f"{self.dock.results_dir()} holds none — the page's CSV button is "
+                      "greyed out.")
         return cfg
+
+    def _used_files(self, before, after, where=None):
+        """Every file the project uses beyond the figure, for the metadata CSV:
+        each layer's own file, plus the SAR an older project left in the SHARED
+        results folder for this event.
+
+        Before results followed the project folder (2026-09-25), the SAR tab wrote
+        into the shared out/interactive/sar beside the figure's Run. That folder
+        holds every event's files, under names with no event or place in them, and
+        a change layer often read a temp copy (the layover fade) or has left the
+        project since. So this event's are the files there that cover `where`
+        (lon, lat: the figure's centre) and whose dates fit the event day."""
+        files = []
+        for lyr in QgsProject.instance().mapLayers().values():
+            try:
+                src = (lyr.source() or "").split("|")[0]
+            except RuntimeError:
+                continue
+            if src and os.path.isabs(src):
+                files.append(src)
+        if where is None:
+            return files
+        day = self._event_day()
+        own = self.dock.results_dir()
+        own = os.path.normcase(os.path.abspath(os.path.join(own, "sar"))) if own else ""
+        shared = set()
+        for lyr in list(before) + list(after):
+            d = os.path.dirname((lyr.source() or "").split("|")[0])
+            if os.path.basename(d) in ("qgis_packages", "planet"):
+                s = os.path.join(os.path.dirname(d), "sar")
+                if os.path.isdir(s) and os.path.normcase(os.path.abspath(s)) != own:
+                    shared.add(s)
+        if day is not None:
+            for s in sorted(shared):
+                files += self._event_sar(s, where, day)
+        return files
+
+    def _event_day(self):
+        """The event's UTC date: the loaded Detection's, else this tab's event time."""
+        from datetime import date
+        det = getattr(self.dock, "detection", None)
+        t = getattr(det, "origin_utc", None) if det is not None else None
+        if t is not None:
+            return t.date()
+        try:
+            return date.fromisoformat(self.dt_edit.dateTime().toString("yyyy-MM-dd"))
+        except (AttributeError, RuntimeError, ValueError):
+            return None
+
+    def _event_sar(self, sdir, where, day, days=120):
+        """The amplitude and change GeoTIFFs in a shared sar/ folder made for this
+        event: a change map whose dates bracket `day` (a multi-temporal one, whose
+        pre scenes are undated, ending within `days` after it), an amplitude scene
+        within `days` of it -- and either covering `where` (lon, lat). The date
+        test reads names only, so few files are opened."""
+        import glob
+        from datetime import date
+        from . import scene_manifest as sm
+        out = []
+        for sub, rx in (("amplitude", sm._SAR_RE), ("change", sm._SAR_CHANGE_RE)):
+            for p in sorted(glob.glob(os.path.join(sdir, sub, "*.tif"))):
+                m = rx.match(os.path.basename(p))
+                if not m:
+                    continue
+                try:
+                    if sub == "amplitude":
+                        ok = (m.group("date") != "undated"
+                              and abs((date.fromisoformat(m.group("date")) - day).days) <= days)
+                    else:
+                        post, pre = date.fromisoformat(m.group("post")), m.group("pre")
+                        ok = post >= day and (date.fromisoformat(pre) <= day if pre
+                                              else (post - day).days <= days)
+                except ValueError:
+                    continue
+                if ok and self._raster_covers(p, where):
+                    out.append(p)
+        return out
+
+    @staticmethod
+    def _raster_covers(path, where):
+        """True if the GeoTIFF's extent holds the (lon, lat) point -- a file in the
+        shared folder may since hold another place under the same name."""
+        from osgeo import gdal
+        try:
+            ds = gdal.Open(path)
+            if ds is None:
+                return False
+            gt, w, h = ds.GetGeoTransform(), ds.RasterXSize, ds.RasterYSize
+            crs = QgsCoordinateReferenceSystem.fromWkt(ds.GetProjection())
+            ds = None
+            if not crs.isValid():
+                return False
+            pt = QgsCoordinateTransform(QgsCoordinateReferenceSystem("EPSG:4326"), crs,
+                                        QgsProject.instance()).transform(
+                QgsPointXY(float(where[0]), float(where[1])))
+        except Exception:
+            return False
+        xs = (gt[0], gt[0] + gt[1] * w + gt[2] * h)
+        ys = (gt[3], gt[3] + gt[4] * w + gt[5] * h)
+        return min(xs) <= pt.x() <= max(xs) and min(ys) <= pt.y() <= max(ys)
 
     def _maxar_streams(self, before, after):
         """The Maxar strips streamed into this project, for scene_manifest:

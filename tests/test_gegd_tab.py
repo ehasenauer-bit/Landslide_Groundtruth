@@ -615,7 +615,8 @@ mx = SM.collect(dock.results_dir(), "AK2099-0001", viewer={"Before": [], "After"
                 maxar=streams).get("maxar", [])
 s31 = tab._row_strips[row31].strip
 r31 = next((r for r in mx if r["scene_id"] == (s31.catalog_id or s31.feature_id)), {})
-check(f"the Maxar table holds the figure's strips only ({len(mx)})", len(mx) == 2)
+check(f"the Maxar table holds every strip streamed into the project ({len(mx)}/{len(streams)})",
+      len(mx) == len(streams) == len(tab._stream_layers))
 check(f"a row is the strip's catalog ID, time and archive ({r31.get('scene_id')})",
       r31.get("acquired_utc", "").startswith("2026-08-31")
       and r31.get("archive") == SM.ARCHIVE_GEGD

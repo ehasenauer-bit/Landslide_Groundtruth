@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The 3D viewer's metadata CSV: the figure's scenes plus every SAR scene, as
+"""The 3D viewer's metadata CSV: every scene the project used, SAR included, as
 small per-mission tables someone outside the project can fetch the scenes from.
 
 One CSV, <event ID>_remote_sensing.csv, with six columns (event_id, side,
@@ -11,9 +11,11 @@ scene_manifest reads what each imagery tab leaves in the project folder, not
 the tables on screen (empty again after a reopen). These checks pin the ways a
 row could go wrong without anyone noticing in the CSV itself:
 
-  * the wrong scenes -- only the figure's optical / Planet / Maxar scenes, but
-    every downloaded SAR scene; a search candidate never downloaded must not
-    appear, and a downloaded one whose search entry is gone must not vanish;
+  * the wrong scenes -- every scene the project downloaded or has a layer of
+    (Ethan, 2026-11-30; it was the figure's plus every SAR scene), but from the
+    shared folder only this event's; a search candidate never downloaded must
+    not appear, and a downloaded one whose search entry is gone must not vanish;
+    a SAR change map lists the scenes its name dates;
   * an empty cell -- a value the project never recorded reads "n/a";
   * the wrong identity -- the right archive + dataset, the Maxar catalog ID
     (not GEGD's UUID), the loaded Detection's event id on every row whatever a
@@ -209,21 +211,21 @@ with tempfile.TemporaryDirectory() as proj:
     secs = M.collect(proj, ev, viewer=figure, maxar=streams)
     every = M.collect(proj, ev, maxar=streams)
 
-    # ---- the right scenes
-    check("the figure's Sentinel-2 scene and nothing else optical",
-          ids(secs, "sentinel2") == [S2_PRE] and "landsat" not in secs, ids(secs, "sentinel2"))
-    check("the figure's multi-scene Planet render lists each scene render.json names",
-          sorted(ids(secs, "planetscope"))
-          == ["20990105_200000_10_aaaa", "20990105_200001_10_bbbb"], ids(secs, "planetscope"))
+    # ---- the right scenes: everything the project used, not just the figure's
+    check("every optical scene the project downloaded, in the figure or not",
+          ids(secs, "sentinel2") == [S2_PRE, S2_GONE] and ids(secs, "landsat") == [LS_POST],
+          {k: ids(secs, k) for k in ("sentinel2", "landsat")})
+    check("a multi-scene Planet render lists each scene render.json names",
+          {"20990105_200000_10_aaaa", "20990105_200001_10_bbbb"} <= set(ids(secs, "planetscope"))
+          and len(secs["planetscope"]) == 4, ids(secs, "planetscope"))
     check("every downloaded SAR scene, though none is in the figure",
           len(secs.get("sar_sentinel1", [])) == 2 and len(secs.get("sar_nisar", [])) == 1)
-    check("Maxar: the figure's strips only (one with a record, one without)",
-          sorted(ids(secs, "maxar")) == ["10300100LOST000", "10400100ABCDEF00"],
-          ids(secs, "maxar"))
-    check("no figure given -> every downloaded scene",
-          sorted(ids(every, "sentinel2")) == sorted([S2_PRE, S2_GONE])
-          and ids(every, "landsat") == [LS_POST] and len(every["planetscope"]) == 4
-          and len(every["maxar"]) == 3, {k: len(v) for k, v in every.items()})
+    check("Maxar: every strip streamed into the project (with a record or without)",
+          sorted(ids(secs, "maxar")) == ["10300100LOST000", "10400100ABCDEF00",
+                                         "10400100ABCDEF01"], ids(secs, "maxar"))
+    check("the project's own folder is listed whole, figure or no figure",
+          {k: ids(secs, k) for k in secs} == {k: ids(every, k) for k in every},
+          {k: len(v) for k, v in every.items()})
     check("a search candidate that was never downloaded is not a row",
           "S2A_NEVER_DOWNLOADED" not in ids(every, "sentinel2"))
     check("a re-toned Planet render is the same scene, not a second row",
@@ -231,7 +233,8 @@ with tempfile.TemporaryDirectory() as proj:
     check("a hashed Planet render render.json no longer knows keeps its tag",
           "20990110_3scenes_deadbeef" in ids(every, "planetscope"))
     check("tables come in SECTIONS order, empty ones left out",
-          list(every) == [k for k, _t in M.SECTIONS if k in every] and "landsat" not in secs)
+          list(every) == [k for k, _t in M.SECTIONS if k in every]
+          and "maxar" not in M.collect(proj, ev))
 
     # ---- no empty cell; the six columns plus the search line, nothing else
     for name, ss in (("figure", secs), ("everything", every)):
@@ -428,6 +431,112 @@ with tempfile.TemporaryDirectory() as root:
     check("a Run that recorded relative layer paths is read beside its metadata.json, "
           "whatever the working directory", ids(rel_secs, "sentinel2") == [S2_REL],
           {k: ids(rel_secs, k) for k in rel_secs})
+
+# ---------------------------------------------------------------- SAR change maps
+# A change map's name dates its scenes. Every naming the SAR tab has used (the
+# skeletons of the files in Ethan's results folders, 2026-11-30).
+for name, want in (
+        ("S1_change_log-ratio_2026-07-28_to_2026-08-21_t160_VV_7x7_20m_lee5_rn_a8.tif",
+         ("S1", "2026-07-28", "2026-08-21", "160")),
+        ("NISAR_change_log-ratio_MERGED_desc_2026-08-01_to_2026-08-13_t14_HH_7x7_15km_20m_lee5_rn_a8.tif",
+         ("NISAR", "2026-08-01", "2026-08-13", "14")),
+        ("S1_MERGED_agreeing_only_log-ratio_asce+desc_2026-07-30_to_2026-08-23_t14+94_VV_7x7_10km_20m_lee5_rn_a8.tif",
+         ("S1", "2026-07-30", "2026-08-23", "14+94")),
+        ("S1_change_log-ratio_FILLED_asce_from_none_2026-08-01_to_2026-08-13_t65_VV_fill-asce_7x7_15km_20m_lee5_rn_a8.tif",
+         ("S1", "2026-08-01", "2026-08-13", "65")),
+        ("S1_change_MT_int-corr_3xpre_to_2026-08-21_t160_VH_7x7_20m_lee5_rn_a8.tif",
+         ("S1", None, "2026-08-21", "160")),
+        ("S1_change_log-ratio_x.tif", None)):
+    m = M._SAR_CHANGE_RE.match(name)
+    got = m and (m.group("tag"), m.group("pre"), m.group("post"), m.group("tracks"))
+    check(f"change-map name read: {name[:48]}…", got == want, got)
+
+# ---------------------------------------------------------------- every file the project uses
+# Ethan, 2026-11-30: "make sure the csv logs all files used in the project
+# including SAR images". An older project's SAR sits in the SHARED folder, under
+# names with no event in them, often as change maps only (the amplitudes were
+# not kept, or were overwritten); the 3D tab names this event's files (layers=).
+with tempfile.TemporaryDirectory() as root:
+    proj = os.path.join(root, "project")
+    os.makedirs(proj)
+    shared = os.path.join(root, "shared")
+    pkg, sar = os.path.join(shared, "qgis_packages"), os.path.join(shared, "sar")
+    ev = "20990115_1200"                # the Detection: 2099-01-15 12:00 UTC
+    run = "event_990115_1200"
+    S2_A = "S2A_MSIL2A_20990110T213529_R086_T05VPG_20990110T233244"
+    S2_B = "S2B_MSIL2A_20990120T213531_R086_T05VPG_20990121T003818"
+    hl_pre = os.path.join(pkg, f"{run}_pre_2099-01-10_highlight.tif")
+    hl_post = os.path.join(pkg, f"{run}_post_2099-01-20_highlight.tif")
+    dndsi = os.path.join(pkg, f"{run}_dndsi_2099-01-10_vs_2099-01-20.tif")
+    write(os.path.join(pkg, f"{run}_metadata.json"), {
+        "event_id": run, "sensor": "s2", "lat": LAT, "lon": LON, "search_radius_km": R,
+        "pre_scenes": [S2_A], "post_scenes": [S2_B],
+        "pre_dates": ["2099-01-10"], "post_dates": ["2099-01-20"],
+        "layers": [hl_pre, hl_post, dndsi]})
+    lr = write(os.path.join(sar, "change", "S1_change_log-ratio_2099-01-08_to_2099-01-20"
+                                           "_t160_VV_7x7_20m_lee5_rn_a8.tif"), "x")
+    ic = write(os.path.join(sar, "change", "S1_change_int-corr_3xpre_to_2099-01-20"
+                                           "_t160_VV_7x7_20m_lee5_rn_a8.tif"), "x")
+    mg = write(os.path.join(sar, "change", "NISAR_MERGED_agreeing_only_log-ratio_asce+desc"
+                                           "_2099-01-06_to_2099-01-22_t14+94_HH_7x7_15km_20m"
+                                           "_lee5_rn_a8.tif"), "x")
+    amp = write(os.path.join(sar, "amplitude", "S1_2099-01-08_desc_t160_VV_20m.tif"), "x")
+    write(os.path.join(sar, "change", "S1_change_log-ratio_2099-03-01_to_2099-03-13"
+                                      "_t65_VV_7x7_20m_lee5_rn_a8.tif"), "x")   # another event's
+    write(os.path.join(sar, "amplitude", "S1_2099-03-01_asce_t65_VV_20m.tif"), "x")
+    S1_08 = "S1A_IW_GRDH_1SDV_20990108T030000_20990108T030025_012345_00ABCD_rtc"
+    sar_search = {"event_id": "AK2099-0303", "lat": 61.0, "lon": -149.0,
+                  "params": {"radius_km": 15, "pre_days": 30, "post_days": 60},
+                  "datetime_utc": "2099-03-05T00:00:00",
+                  "pre": [{"id": S1_08, "date": "2099-01-08T03:00:00",
+                           "orbit_state": "descending", "relative_orbit": 160,
+                           "source": "Sentinel-1", "geometry": full}], "post": []}
+    write(os.path.join(sar, "search.json"), sar_search)       # another event searched last
+    fig = {"Before": [hl_pre], "After": [hl_post]}
+
+    def sar_rows(secs, key):
+        return [(r["side"], r["acquired_utc"][:10], r["scene_id"]) for r in secs.get(key, [])]
+
+    check("the shared folder's SAR is not read unless named",
+          not any(k.startswith("sar_") for k in M.collect(proj, ev, viewer=fig)))
+    used = M.collect(proj, ev, viewer=fig, layers=[lr, ic, mg, amp])
+    check("this event's S1, each dated scene once: the amplitude and the change maps' "
+          "names agree on 01-08, the multi-temporal map adds no undated pre scenes",
+          sar_rows(used, "sar_sentinel1") == [("before", "2099-01-08", NA),
+                                              ("after", "2099-01-20", NA)],
+          sar_rows(used, "sar_sentinel1"))
+    check("a merged asc+desc NISAR map lists its two dated scenes",
+          sar_rows(used, "sar_nisar") == [("before", "2099-01-06", NA),
+                                          ("after", "2099-01-22", NA)],
+          sar_rows(used, "sar_nisar"))
+    check("another event's SAR in the same shared folder stays out",
+          not any(d.startswith("2099-03") for k in ("sar_sentinel1", "sar_nisar")
+                  for _s, d, _i in sar_rows(used, k)))
+    check("another event's shared search.json gives no id and no search line",
+          all(r["scene_id"] == NA and r["_search"] == NA
+              for r in used.get("sar_sentinel1", [])))
+    check("every SAR row carries the Detection's event id",
+          all(r["event_id"] == ev for k in ("sar_sentinel1", "sar_nisar")
+              for r in used.get(k, [])))
+    write(os.path.join(sar, "search.json"), dict(sar_search, event_id=ev))
+    trusted = M.collect(proj, ev, viewer=fig, layers=[lr, amp])
+    check("a shared search.json that names this event gives the scene id, once",
+          sar_rows(trusted, "sar_sentinel1") == [("before", "2099-01-08", S1_08),
+                                                 ("after", "2099-01-20", NA)],
+          sar_rows(trusted, "sar_sentinel1"))
+    check("a dNDSI layer from the shared folder uses both its scenes",
+          ids(M.collect(proj, ev, layers=[dndsi]), "sentinel2") == [S2_A, S2_B])
+    check("...and a single-side layer only its own",
+          ids(M.collect(proj, ev, layers=[hl_post]), "sentinel2") == [S2_B])
+
+    # the project's own sar/: every change map's scenes, no layer needed
+    own_sar = os.path.join(proj, "sar")
+    write(os.path.join(own_sar, "change", "S1_change_log-ratio_2099-01-08_to_2099-01-20"
+                                          "_t160_VV_7x7_20m_lee5_rn_a8.tif"), "x")
+    check("the project's own change maps are listed without being named",
+          sar_rows(M.collect(proj, ev), "sar_sentinel1")
+          == [("before", "2099-01-08", NA), ("after", "2099-01-20", NA)],
+          sar_rows(M.collect(proj, ev), "sar_sentinel1"))
 
 # ---------------------------------------------------------------- the page
 evil = M._row("sentinel2", NA, scene_id="</script><b>x")
