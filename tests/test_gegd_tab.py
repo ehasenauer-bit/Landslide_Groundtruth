@@ -310,7 +310,6 @@ bad = [f for f in sorted(os.listdir(PLUG)) if f.startswith("gegd_") and f.endswi
 check(f"no gegd_*.py reads the Environment output field (offenders: {bad})", not bad)
 
 print("\n=== 'Use it in every tab' fills the tab; origin time handling ===")
-dock.det_id_edit.setText("AK2026-0808")
 # What a user typing 13:00:42 into the UTC field produces: the wall clock, LocalTime spec.
 dock.det_time_edit.setDateTime(QDateTime(QDate(2026, 8, 8), QTime(13, 0, 42)))
 dock.det_lat_edit.setText("60.0265")
@@ -323,10 +322,11 @@ check(f"lat/lon/radius filled ({tab.lat_edit.text()}, {tab.lon_edit.text()}, "
 origin, det = tab._origin_utc()
 check(f"matching detection: origin keeps its seconds, as aware UTC ({origin.isoformat()})",
       det is not None and origin == datetime(2026, 8, 8, 13, 0, 42, tzinfo=timezone.utc))
-check(f"event id is the detection's ({tab._event_id()})", tab._event_id() == "AK2026-0808")
+check(f"event id is the detection's, its origin time to the minute ({tab._event_id()})",
+      tab._event_id() == "20260808_1300" and dock.det_id_edit.text() == "20260808_1300")
 lbl = tab._event_label.text()
 check("event line names the record and spells out Alaska time",
-      "AK2026-0808" in lbl and "AKDT" in lbl)
+      "20260808_1300" in lbl and "AKDT" in lbl)
 tab.lat_edit.setText("61.0")                   # no longer the detection's place
 origin2, det2 = tab._origin_utc()
 check(f"unmatched: 'No detection record matches', origin = field wall clock as UTC "
@@ -494,7 +494,7 @@ check("after is above before in the layer tree, both visible",
 check(f"the search-area folder is above the stream folder ({root_groups()})", outlines_on_top())
 check("rights metadata names Vantor and AEC internal use",
       "Vantor" in " ".join(a.metadata().rights()) and "AEC internal" in " ".join(a.metadata().rights()))
-SJ = os.path.join(PROJ, "gegd", "AK2026-0808", "search.json")
+SJ = os.path.join(PROJ, "gegd", "20260808_1300", "search.json")
 check("search.json written beside the project", os.path.isfile(SJ))
 sj = open(SJ, encoding="utf-8").read() if os.path.isfile(SJ) else ""
 check("search.json holds no key", sj and DUMMY not in sj)
@@ -627,8 +627,8 @@ check("the viewer's CSV payload has the Maxar rows, and its search line",
       csv_cfg is not None and "Maxar / WorldView" in csv_cfg["tables"]
       and "Maxar:FinishedFeature" in csv_cfg["csv"]
       and any(l.startswith("Maxar / WorldView: within") for l in csv_cfg["searches"]))
-check(f"the CSV is named for the Detection's UTC date ({csv_cfg and csv_cfg['name']})",
-      csv_cfg is not None and csv_cfg["name"] == "2026-08-08_remote_sensing.csv")
+check(f"the CSV is named for the Detection's event ID ({csv_cfg and csv_cfg['name']})",
+      csv_cfg is not None and csv_cfg["name"] == "20260808_1300_remote_sensing.csv")
 
 print("\n=== table and footprints select each other ===")
 tab._table.selectRow(row31)

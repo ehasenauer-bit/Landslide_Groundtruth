@@ -2194,7 +2194,7 @@ class Viewer3DTab(QWidget):
 
 
     def _viewer_stem(self):
-        """A filename stem naming the event, e.g. 'AK2026-0204_3d' — falling back
+        """A filename stem naming the event, e.g. '20260204_0848_3d' — falling back
         to the imagery dates, then to the old fixed name."""
         det = getattr(self.dock, "detection", None)
         if det is not None and getattr(det, "event_id", ""):
@@ -2363,22 +2363,21 @@ class Viewer3DTab(QWidget):
             return ""
         return self._thumb_uri(img)
 
-    def _event_date(self):
-        """The event's UTC date, YYYY-MM-DD: the loaded Detection's origin time,
-        else this tab's event time; "" when neither can be read."""
-        det = getattr(self.dock, "detection", None)
-        t = getattr(det, "origin_utc", None) if det is not None else None
-        if t is not None:
-            return t.strftime("%Y-%m-%d")
+    def _csv_event_id(self, event_id):
+        """The event ID the metadata CSV is named for: the loaded Detection's
+        (YYYYMMDD_HHMM, its origin time), else this tab's event time in the same
+        form; "" when neither can be read."""
+        if event_id:
+            return event_id
         try:
-            return self.dt_edit.dateTime().toString("yyyy-MM-dd")
+            return self.dt_edit.dateTime().toString("yyyyMMdd_HHmm")
         except (AttributeError, RuntimeError):
             return ""
 
     def _scene_csv(self, before, after):
         """The page's scene tables (see scene_manifest.payload): the figure's
         scenes plus every downloaded SAR scene, in one CSV for a reader outside
-        this project, named <event date>_remote_sensing.csv, and how each source
+        this project, named <Event ID>_remote_sensing.csv, and how each source
         was searched (for imagery_details.txt). None on any failure -- the viewer
         still exports, just with its CSV button greyed out."""
         from . import scene_manifest as sm
@@ -2392,7 +2391,7 @@ class Viewer3DTab(QWidget):
             sections = sm.collect(self.dock.results_dir(), event_id,
                                   viewer={"Before": paths(before), "After": paths(after)},
                                   maxar=self._maxar_streams(before, after))
-            cfg = sm.payload(sections, self._event_date())
+            cfg = sm.payload(sections, self._csv_event_id(event_id))
         except Exception as e:
             self._log(f"Metadata CSV skipped ({type(e).__name__}: {e}).")
             return None

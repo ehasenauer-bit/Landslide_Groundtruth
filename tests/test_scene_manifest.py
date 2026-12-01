@@ -2,7 +2,7 @@
 """The 3D viewer's metadata CSV: the figure's scenes plus every SAR scene, as
 small per-mission tables someone outside the project can fetch the scenes from.
 
-One CSV, <event date>_remote_sensing.csv, with six columns (event_id, side,
+One CSV, <event ID>_remote_sensing.csv, with six columns (event_id, side,
 acquired_utc, scene_id, archive, dataset), rows grouped by mission; how each
 source was searched goes once per source into imagery_details.txt. Ethan cut it
 to this on 2026-11-18 from per-mission tables of 26-28 columns.
@@ -337,10 +337,10 @@ with tempfile.TemporaryDirectory() as proj:
               for l in lines), lines)
 
     # ---- what the viewer embeds
-    pl = M.payload(secs, "2099-01-02")
-    check("payload: <event date>_remote_sensing.csv, the CSV, the count, the missions, "
+    pl = M.payload(secs, "20990102_0304")
+    check("payload: <event ID>_remote_sensing.csv, the CSV, the count, the missions, "
           "the searches",
-          pl["name"] == "2099-01-02_remote_sensing.csv" and pl["csv"] == text
+          pl["name"] == "20990102_0304_remote_sensing.csv" and pl["csv"] == text
           and pl["n"] == len(flat) and pl["tables"] == titles and pl["searches"] == lines)
     check("a date unfit for a file name is made safe; none at all still names the file",
           M.payload(secs, "2099/01/02")["name"] == "2099_01_02_remote_sensing.csv"

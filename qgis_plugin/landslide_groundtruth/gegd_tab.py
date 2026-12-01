@@ -159,7 +159,7 @@ def _wall(qdt):
 
 
 def _safe_id(text):
-    """An event id fit for a folder name ('AK2026-0808', 'event_260808_1300')."""
+    """An event id fit for a folder name ('20260808_1300', 'event_260808_1300')."""
     s = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(text or "")).strip("._-")
     return s or "event"
 

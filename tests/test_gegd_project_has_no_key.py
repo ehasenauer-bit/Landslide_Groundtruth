@@ -228,7 +228,7 @@ check("… and no header or query form of a key anywhere",
 check("the tab's own fields were saved (so the absence above is not an empty project)",
       b"lat_edit" in qgs and b"60.0265" in qgs and b"gegd" in qgs)
 # Project entries are XML elements named after the widget (<gegd><lat_edit …>).
-# (det_id_edit, the detection's event id, is a legitimate dock entry.)
+# (det_id_edit, the detection's event id, is read-only and never saved.)
 check("no project entry is named after a key field (key_edit, _id_edit)",
       not re.search(rb"<(key_edit|_id_edit)\b", qgs))
 for l in made + [wms]:

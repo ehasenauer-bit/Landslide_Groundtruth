@@ -417,7 +417,7 @@ _VIEWER_JS = r'''
 
   // ---------- metadata CSV: the figure's scenes, plus every SAR scene ----------
   // CFG.scene_csv is built by the plugin at export time (scene_manifest.py): one
-  // CSV, <event date>_remote_sensing.csv, six columns, rows grouped by mission. Wired
+  // CSV, <event ID>_remote_sensing.csv, six columns, rows grouped by mission. Wired
   // before WebGL starts, so the table still saves where the 3D view cannot run.
   (function () {
     var b = document.getElementById("csvBtn"), S = CFG.scene_csv;

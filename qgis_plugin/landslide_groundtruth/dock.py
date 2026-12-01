@@ -768,12 +768,15 @@ class LandslideDock(QgsDockWidget):
         v.addWidget(self.help_toggle.adopt(hint))     # behind "? Help"
 
         form = QFormLayout()
+        # Read-only, so it is never saved into the project either (project_state
+        # skips read-only fields): an old project's typed ID can't come back.
         self.det_id_edit = QLineEdit()
-        self.det_id_edit.setPlaceholderText("AK2026-0204   (filled in from the date if left blank)")
+        self.det_id_edit.setReadOnly(True)
+        self.det_id_edit.setPlaceholderText("YYYYMMDD_HHMM, from the origin time")
         self.det_id_edit.setToolTip(
-            "The catalogue key for this event. It is stamped onto the output "
-            "filenames and the exported CSV so the results can be joined back "
-            "to the detection catalogue.")
+            "The event's ID: its origin time (UTC) as YYYYMMDD_HHMM, set from the "
+            "origin time below. It is stamped onto the output filenames and the "
+            "metadata CSV (<Event ID>_remote_sensing.csv).")
         form.addRow("Event ID", self.det_id_edit)
 
         self.det_time_edit = QDateTimeEdit(QDateTime.currentDateTimeUtc())
@@ -794,7 +797,7 @@ class LandslideDock(QgsDockWidget):
         form.addRow("Longitude", self.det_lon_edit)
         v.addLayout(form)
 
-        for w in (self.det_id_edit, self.det_lat_edit, self.det_lon_edit):
+        for w in (self.det_lat_edit, self.det_lon_edit):
             w.textChanged.connect(self._read_detection)
         self.det_time_edit.dateTimeChanged.connect(self._read_detection)
 
@@ -841,7 +844,7 @@ class LandslideDock(QgsDockWidget):
 
     def _read_detection(self, *_):
         """Rebuild the Detection from the fields, and echo it back."""
-        from .detection import Detection
+        from .detection import Detection, event_id_for
         lat = self._num_or_none(self.det_lat_edit)
         lon = self._num_or_none(self.det_lon_edit)
         warn = []
@@ -855,29 +858,26 @@ class LandslideDock(QgsDockWidget):
             warn.append(f"Longitude {lon:+g} is POSITIVE (eastern hemisphere). "
                         "Alaska and the Yukon are negative — check for a dropped "
                         "minus sign.")
-        det = Detection(
-            event_id=self.det_id_edit.text().strip(),
-            origin_utc=self.det_time_edit.dateTime().toPyDateTime(),
-            lat=lat, lon=lon)
-        if not det.event_id and det.origin_utc:
-            det.event_id = f"AK{det.origin_utc:%Y-%m%d}"
+        det = Detection(origin_utc=self.det_time_edit.dateTime().toPyDateTime(),
+                        lat=lat, lon=lon)
+        det.event_id = event_id_for(det.origin_utc)
+        self.det_id_edit.setText(det.event_id)
         self.detection = det if det.is_locatable() else None
         self._render_detection(warn)
 
     def _clear_detection(self):
-        for w in (self.det_id_edit, self.det_lat_edit, self.det_lon_edit):
+        for w in (self.det_lat_edit, self.det_lon_edit):
             w.clear()
         self.detection = None
         self._render_detection()
 
     # "Try an example": the Iliamna Volcano landslide of 2026-08-08, the event the
-    # plugin's Volume, Fusion and SAR work was developed on (event id, origin time
-    # UTC, lat, lon).
-    EXAMPLE_EVENT = ("AK2026-0808", "2026-08-08 13:00:00", "60.0265", "-153.0559")
+    # plugin's Volume, Fusion and SAR work was developed on (origin time UTC, lat,
+    # lon; its event ID follows from the time: 20260808_1300).
+    EXAMPLE_EVENT = ("2026-08-08 13:00:00", "60.0265", "-153.0559")
 
     def _load_example(self):
-        eid, when, lat, lon = self.EXAMPLE_EVENT
-        self.det_id_edit.setText(eid)
+        when, lat, lon = self.EXAMPLE_EVENT
         self.det_time_edit.setDateTime(QDateTime.fromString(when, "yyyy-MM-dd HH:mm:ss"))
         self.det_lat_edit.setText(lat)
         self.det_lon_edit.setText(lon)

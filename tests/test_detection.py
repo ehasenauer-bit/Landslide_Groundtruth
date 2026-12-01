@@ -53,7 +53,14 @@ assert (d.lat,d.lon)==(60.5,-140.6)
 assert not hasattr(d,"loc_error_km") and not hasattr(d,"vol_best_m3"), "the record dropped them"
 for gone in ("det_err_spin","det_vol_edit","det_vol_lo_edit","det_vol_hi_edit"):
     assert not hasattr(s,gone), gone
-assert d.event_id=="AK2026-0204", d.event_id
+assert d.event_id=="20260204_0848", d.event_id      # the origin time, YYYYMMDD_HHMM
+assert s.det_id_edit.text()=="20260204_0848" and s.det_id_edit.isReadOnly()
+from landslide_groundtruth import project_state as PS
+assert not PS._persistable(s.det_id_edit), "a derived ID must not be saved into the project"
+s.det_id_edit.setText("2026-08-24 Azumi Event")    # what an old project held
+s.det_lat_edit.setText("60.5")                     # any edit re-derives it
+assert s.detection.event_id=="20260204_0848" and s.det_id_edit.text()=="20260204_0848"
+s.det_lat_edit.setText("60.50")
 assert "previous day" in s.det_summary.text()
 assert "Sentinel-2 15 km · PlanetScope 10 km · Maxar 15 km" in s.det_summary.text()
 assert "location error" not in s.det_summary.text().lower()
