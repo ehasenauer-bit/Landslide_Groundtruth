@@ -2961,9 +2961,7 @@ class SarTab(QWidget):
                 rec = self._roles_scenes(roles)
                 provenance.stamp(data_path, rec)
                 try:
-                    fd, opath = tempfile.mkstemp(suffix=".tif",
-                                                 prefix="landslide_change_")
-                    os.close(fd)
+                    opath = self._cd_display_path(data_path)
                     faded = self._write_change_with_fade(
                         opath, out, gt, proj,
                         roles["post"].get("orbit_state"), SIG[mkey][1], mkey,
@@ -2971,20 +2969,20 @@ class SarTab(QWidget):
                 except Exception as e:               # noqa: BLE001
                     self._warn(f"Could not write {label}: {e}")
                     continue
-                if not faded and data_path:
-                    # unfaded, the temp file is byte-identical to the durable one
-                    # — point the layer at the durable copy so the map does not
-                    # go stale when the temp dir is cleaned
-                    try:
-                        os.remove(opath)
-                    except OSError:
-                        pass
+                if faded:
+                    # the RGBA copy is what the layer reads, so it carries the
+                    # record too, like every other file a layer is made from
+                    provenance.stamp(opath, rec)
+                elif data_path:
+                    # unfaded, the display copy is byte-identical to the durable
+                    # one — point the layer at the durable copy instead
+                    self._drop_display_copy(opath)
                     opath = data_path
                 lyr = QgsRasterLayer(opath, label)
                 if not lyr.isValid():
                     self._warn(f"{label}: result raster failed to load.")
                     continue
-                provenance.set_layer(lyr, rec)       # opath may be the faded temp copy
+                provenance.set_layer(lyr, rec)       # opath may be the faded display copy
                 if not faded:                        # RGBA (faded) is self-styled
                     self._style_cd_layer(lyr, mkey)
                 if cd_group is None:
@@ -3269,6 +3267,46 @@ class SarTab(QWidget):
             self._append_log("  could not save the float32 change raster: "
                              f"{type(e).__name__}: {e}")
             return None
+
+    # the faded copies' own folder, under sar/change/ (see _cd_display_path)
+    CD_DISPLAY_DIR = "display"
+
+    @classmethod
+    def _cd_display_path(cls, data_path):
+        """Where a change map's display copy is written: the file its layer reads
+        when the layover fade bakes the colour ramp into RGBA.
+
+        Beside the durable float32 file, in sar/change/display/, named after it
+        + "_faded". It used to be a tempfile, which QGIS marks 'temporary' and
+        macOS sweeps after a few days, leaving the saved project's layer blank.
+        A subfolder, because scene_manifest reads every .tif directly in
+        sar/change/ as an analysis product, and a picture is not one.
+
+        A tempfile only when there is no durable file to sit beside (an unsaved
+        project with no results folder, or its write failed)."""
+        if data_path:
+            d = os.path.join(os.path.dirname(data_path), cls.CD_DISPLAY_DIR)
+            os.makedirs(d, exist_ok=True)
+            stem = os.path.splitext(os.path.basename(data_path))[0]
+            return os.path.join(d, f"{stem}_faded.tif")
+        fd, path = tempfile.mkstemp(suffix=".tif", prefix="landslide_change_")
+        os.close(fd)
+        return path
+
+    @classmethod
+    def _drop_display_copy(cls, path):
+        """Remove a display copy the layer will not read (the fade dimmed nothing),
+        and its display/ folder if that leaves it empty. Never fatal."""
+        try:
+            os.remove(path)
+        except OSError:
+            return
+        d = os.path.dirname(path)
+        if os.path.basename(d) == cls.CD_DISPLAY_DIR:
+            try:
+                os.rmdir(d)              # only succeeds when empty
+            except OSError:
+                pass
 
     def _write_change_with_fade(self, opath, out, gt, proj, orbit_state, thr, mkey,
                                 radar=S1, geom=None):
