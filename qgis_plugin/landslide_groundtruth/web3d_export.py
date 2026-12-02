@@ -423,7 +423,7 @@ _VIEWER_JS = r'''
     var b = document.getElementById("csvBtn"), S = CFG.scene_csv;
     if (!S || !S.n || !S.csv) {
       b.disabled = true;
-      b.title = S ? "None of the figure's layers was a downloaded scene, and the project had no SAR, when this viewer was exported."
+      b.title = S ? "No scene this project used had a known scene ID when this viewer was exported."
                   : "This viewer was exported without a scene list.";
       return;
     }

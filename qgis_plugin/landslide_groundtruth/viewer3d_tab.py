@@ -2415,6 +2415,10 @@ class Viewer3DTab(QWidget):
             sar = [p for p in used
                    if os.path.basename(os.path.dirname(p)) in ("amplitude", "change")
                    and os.path.basename(os.path.dirname(os.path.dirname(p))) == "sar"]
+            # Every row carries the CSV's own Event ID (the Detection's, else this
+            # tab's event time, YYYYMMDD_HHMM). With no Detection loaded the rows
+            # used to carry each run's own 'event_260821_1318'.
+            event_id = self._csv_event_id(event_id)
             sections = sm.collect(self._own_results_dir(), event_id,
                                   viewer={"Before": paths(before), "After": paths(after)},
                                   maxar=self._maxar_streams(before, after),
@@ -2433,11 +2437,12 @@ class Viewer3DTab(QWidget):
         if cfg["n"]:
             self._log(f"Metadata CSV: {cfg['n']} scene(s) — {', '.join(cfg['tables'])}.")
         else:
-            self._log("Metadata CSV: no layer in this project is a downloaded scene and "
-                      f"{self.dock.results_dir()} holds none — the page's CSV button is "
-                      "greyed out.")
-            self._csv_note = (greyed + "no layer in this project is a downloaded scene, "
-                              "and the project folder holds none.")
+            self._log("Metadata CSV: no layer in this project, and nothing in "
+                      f"{self._own_results_dir() or 'its folder'}, names a scene ID (a scene "
+                      "whose ID is unknown is left out) — the page's CSV button is greyed "
+                      "out.")
+            self._csv_note = (greyed + "no layer in this project is a downloaded scene "
+                              "whose scene ID is known, and the project folder holds none.")
         return cfg
 
     def _own_results_dir(self):

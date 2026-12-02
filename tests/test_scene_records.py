@@ -13,8 +13,8 @@ the CSV reads that first. Pinned here:
     trip, a GeoTIFF's LANDSLIDE_SCENES item, a layer's landslide/scenes property;
   * the CSV: records first; an unsaved project lists only what its layers read;
     a run whose metadata.json was overwritten keeps its IDs (record) or at least
-    its side and day (no record); a Maxar delivery's .IMD; what an old layer's
-    name says (Planet preview, Sentinel-2 preview, streamed COG, SAR change);
+    no row at all (no record: no ID); a Maxar delivery's .IMD; what an old layer's
+    name says (Planet preview, Sentinel-2 preview, streamed COG);
   * the tabs: a Run's GeoTIFFs and layers, a Sentinel-2 preview, a Planet tile
     preview and render (dBrightness: both sides), a SAR amplitude and a change
     map's scenes, and the 3D tab gathering it all -- an old Planet preview with
@@ -169,14 +169,9 @@ secs = M.collect(proj, EV)
 s2 = {(r["side"], r["scene_id"], r["acquired_utc"][:10]) for r in secs.get("sentinel2", [])}
 check(f"a run's metadata.json overwritten: its GeoTIFF's record still names it ({s2})",
       ("after", S2_POST, "2099-01-20") in s2 and ("before", S2_PRE, "2099-01-10") in s2)
-check("… and one from before records keeps its side and day, ID n/a",
-      ("after", M.NA, "2099-01-18") in s2)
-# the same day's scene with an ID makes an ID-less row of that day redundant
-tif(os.path.join(pkg, f"{EV}_post_2099-01-20_highlight.tif"))
-secs = M.collect(proj, EV)
-check("an ID-less row is dropped where that side and day has a row with an ID",
-      [r["scene_id"] for r in secs["sentinel2"] if r["acquired_utc"][:10] == "2099-01-20"]
-      == [S2_POST])
+# a row is a scene someone can fetch again (Ethan, 2026-12-01): no n/a scene IDs
+check("… and one from before records, whose ID is gone, is no row (not an n/a one)",
+      not [x for x in s2 if x[2] == "2099-01-18"] and M.NA not in {x[1] for x in s2})
 
 # a Maxar order delivery: the catalog ID is in the strip's .IMD
 mdir = os.path.join(TMP, "maxar", "990116_01_P001_MUL")
@@ -204,8 +199,7 @@ got = M.layer_name_scenes("PlanetScope after 2099-01-25 (2 scenes stitched) · p
 check("… two stitched, two that day: both", sorted(s["id"] for s in got)
       == sorted([PL_POST, "20990125_214059_11_2523"]))
 got = M.layer_name_scenes("PlanetScope after 2099-01-25", planet_search=psearch)
-check("… one shown but two that day: which is a guess, so the day alone",
-      [(s["id"], s["acquired"]) for s in got] == [("", "2099-01-25")])
+check("… one shown but two that day: which is a guess, so nothing", got == [])
 osearch = {"pre": [{"id": S2_PRE, "date": "2099-01-10T21:25:19Z", "source": "Sentinel-2"}]}
 got = M.layer_name_scenes("S2 pre 2099-01-10", optical_search=osearch)
 check("a Sentinel-2 preview: the one scene of that day", [s["id"] for s in got] == [S2_PRE])
@@ -213,10 +207,8 @@ url = ("/vsicurl/https://x.blob.core.windows.net/sentinel2-l2/06/V/VN/2099/01/10
        "S2B_MSIL2A_20990110T212519_N0512_R043_T06VVN_20990110T232136.SAFE/GRANULE/x.tif?sig=1")
 got = M.layer_name_scenes("S2 pre 2099-01-10", url)
 check("a streamed COG names its scene in the URL", [s["id"] for s in got] == [S2_PRE])
-got = M.layer_name_scenes("S1 change log-ratio 2099-01-08→2099-01-20 (t160 VV, 7×7)")
-check("a SAR change layer (a faded temp copy): its two dates",
-      [(s["side"], s["acquired"], s["dataset"]) for s in got]
-      == [("pre", "2099-01-08", "sentinel-1-rtc"), ("post", "2099-01-20", "sentinel-1-rtc")])
+check("a SAR change layer's name dates its scenes but names no ID: nothing",
+      M.layer_name_scenes("S1 change log-ratio 2099-01-08→2099-01-20 (t160 VV, 7×7)") == [])
 check("any other name: nothing", M.layer_name_scenes("Hillshade (multidirectional)") == [])
 
 print("\n=== the tabs record what they make ===")

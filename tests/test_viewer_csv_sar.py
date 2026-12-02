@@ -143,6 +143,15 @@ with tempfile.TemporaryDirectory() as root:
           & picked_unsaved)
     QgsProject.instance().setFileName(os.path.join(proj, "project.qgz"))
 
+    # a search of this event's names the two scenes (a row needs the scene ID)
+    with open(os.path.join(sar, "search.json"), "w") as f:
+        json.dump({"event_id": Det.event_id, "datetime_utc": "2099-01-15T12:00:00",
+                   "pre": [{"id": "S1A_IW_GRDH_1SDV_20990108T030000_X_rtc",
+                            "date": "2099-01-08T03:00:00", "orbit_state": "descending",
+                            "relative_orbit": 160, "source": "Sentinel-1"}],
+                   "post": [{"id": "S1A_IW_GRDH_1SDV_20990120T030000_X_rtc",
+                             "date": "2099-01-20T03:00:00", "orbit_state": "descending",
+                             "relative_orbit": 160, "source": "Sentinel-1"}]}, f)
     secs = M.collect(proj, Det.event_id, viewer={"Before": [pre], "After": []}, layers=used)
     s1 = [(r["side"], r["acquired_utc"][:10]) for r in secs.get("sar_sentinel1", [])]
     check("the CSV lists the event's two S1 scenes and no other SAR",
@@ -177,7 +186,7 @@ with tempfile.TemporaryDirectory() as root:
           lent(frame(box[0] - 1, box[1] - 1, box[2] + 1, box[3] + 1)) == [S1_08])
     check("a frame stopping inside the file, past the centre, does not",
           lent(frame(box[0] - 1, box[1] - 1, box[2] + 1, (WHERE[1] + box[3]) / 2))
-          == [M.NA])
+          == [])
     QgsProject.instance().removeAllMapLayers()
 
 print()

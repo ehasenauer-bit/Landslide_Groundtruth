@@ -217,9 +217,9 @@ with tempfile.TemporaryDirectory() as proj:
           {k: ids(secs, k) for k in ("sentinel2", "landsat")})
     check("a multi-scene Planet render lists each scene render.json names",
           {"20990105_200000_10_aaaa", "20990105_200001_10_bbbb"} <= set(ids(secs, "planetscope"))
-          and len(secs["planetscope"]) == 4, ids(secs, "planetscope"))
-    check("every downloaded SAR scene, though none is in the figure",
-          len(secs.get("sar_sentinel1", [])) == 2 and len(secs.get("sar_nisar", [])) == 1)
+          and len(secs["planetscope"]) == 3, ids(secs, "planetscope"))
+    check("every downloaded SAR scene with a known ID, though none is in the figure",
+          len(secs.get("sar_sentinel1", [])) == 1 and len(secs.get("sar_nisar", [])) == 1)
     check("Maxar: every strip streamed into the project (with a record or without)",
           sorted(ids(secs, "maxar")) == ["10300100LOST000", "10400100ABCDEF00",
                                          "10400100ABCDEF01"], ids(secs, "maxar"))
@@ -230,13 +230,13 @@ with tempfile.TemporaryDirectory() as proj:
           "S2A_NEVER_DOWNLOADED" not in ids(every, "sentinel2"))
     check("a re-toned Planet render is the same scene, not a second row",
           ids(every, "planetscope").count("20981225_211844_55_2534") == 1)
-    # a hash is not a scene ID an archive knows (it used to be listed as one): the
-    # row keeps what the name does say, the side and the day
-    lost = [r for r in every.get("planetscope", []) if r["acquired_utc"] == "2099-01-10"]
-    check(f"a hashed Planet render render.json no longer knows: its side and day, no ID "
-          f"({lost})",
-          "20990110_3scenes_deadbeef" not in ids(every, "planetscope")
-          and len(lost) == 1 and lost[0]["scene_id"] == M.NA and lost[0]["side"] == "after")
+    # a hash is not a scene ID an archive knows (it used to be listed as one), and a
+    # row needs one: the render render.json no longer resolves is no row
+    lost = [r for r in every.get("planetscope", []) if r["acquired_utc"][:10] == "2099-01-10"]
+    check(f"a hashed Planet render render.json no longer knows: no row ({lost})",
+          "20990110_3scenes_deadbeef" not in ids(every, "planetscope") and not lost)
+    check("no row anywhere has an n/a scene ID",
+          not [r for rows in every.values() for r in rows if r["scene_id"] == M.NA])
     check("tables come in SECTIONS order, empty ones left out",
           list(every) == [k for k, _t in M.SECTIONS if k in every]
           and "maxar" not in M.collect(proj, ev))
@@ -250,6 +250,20 @@ with tempfile.TemporaryDirectory() as proj:
               all(set(r) == set(M.COLUMNS) | {"_search"} for rows in ss.values() for r in rows))
     check("every row has the loaded Detection's event id, not the file's",
           all(r["event_id"] == ev for rows in every.values() for r in rows))
+    # With no Detection loaded the rows used to carry each run's own
+    # 'event_990102_0000' (seen in a Wrangell export, 2026-12-01): the Event ID
+    # column is the Detection box's YYYYMMDD_HHMM form, whatever a file was named for.
+    check("a run's own event_YYMMDD_HHMM reads as YYYYMMDD_HHMM",
+          M.event_label("event_260821_1318") == "20260821_1318"
+          and M.event_label("20260821_1318") == "20260821_1318"
+          and M.event_label("AK2099-0101") == "AK2099-0101" and M.event_label("") == "")
+    no_det = M.collect(proj, "")
+    labels = {r["event_id"] for rows in no_det.values() for r in rows}
+    check(f"no Detection: no row says 'event_' ({sorted(labels)})",
+          labels and not any(str(x).startswith("event_") for x in labels))
+    check("a run's event id given in its own form is stamped in the Detection's",
+          {r["event_id"] for rows in M.collect(proj, old).values() for r in rows}
+          == {"20990102_0000"})
 
     # ---- the right values
     check("Sentinel-2 row",
@@ -279,10 +293,8 @@ with tempfile.TemporaryDirectory() as proj:
           cells(secs["sar_nisar"][0]) == (ev, "before", "2098-12-28T05:02:57Z", NI,
                                           M.ARCHIVE_ASF, "NISAR_L2_GCOV_PROVISIONAL_V1"),
           secs["sar_nisar"][0])
-    sx = s1rows.get("2099-01-09", {})
-    check("an unmatched SAR file: date from its name, side from the event date, id n/a",
-          (sx.get("side"), sx.get("acquired_utc"), sx.get("scene_id"))
-          == ("after", "2099-01-09", NA), sx)
+    check("an unmatched SAR file (no search names its scene): no row, not an n/a one",
+          "2099-01-09" not in s1rows, s1rows.get("2099-01-09"))
     mx = {r["scene_id"]: r for r in secs["maxar"]}
     check("Maxar from the cached search: the catalog ID, not GEGD's UUID",
           cells(mx.get("10400100ABCDEF00", {c: "" for c in M.COLUMNS}))
@@ -291,7 +303,7 @@ with tempfile.TemporaryDirectory() as proj:
     check("Maxar strip with no cached record: the layer's catalog ID and time",
           (mx.get("10300100LOST000") or {}).get("acquired_utc") == "2098-12-20T12:00:00Z")
     check("rows sort before -> after inside a table",
-          [r["side"] for r in every["sar_sentinel1"]] == ["before", "after"]
+          [r["side"] for r in every["sentinel2"]] == ["before", "after"]
           and [r["side"] for r in every["maxar"]][-1] == "after")
 
     # ---- how each source was searched
@@ -332,7 +344,7 @@ with tempfile.TemporaryDirectory() as proj:
           and [tuple(b.values()) for b in back] == [cells(r) for r in flat])
     colls = [b["dataset"] for b in back]
     check("SAR rows come last, together",
-          colls[-3:] == ["sentinel-1-rtc", "sentinel-1-rtc", "NISAR_L2_GCOV_PROVISIONAL_V1"],
+          colls[-2:] == ["sentinel-1-rtc", "NISAR_L2_GCOV_PROVISIONAL_V1"],
           colls)
     check("no blank cell and no search line in the CSV",
           ",," not in text and not re.search(r",\r\n", text) and "within" not in text)
@@ -357,9 +369,9 @@ with tempfile.TemporaryDirectory() as proj:
     # ---- one tab's odd file never costs the others
     write(os.path.join(sdir, "search.json"), "{not json")
     rows3 = M.collect(proj, ev)
-    check("an unreadable SAR search still lists the optical scenes and the SAR files",
-          "sentinel2" in rows3 and len(rows3.get("sar_sentinel1", [])) == 2
-          and len(rows3.get("sar_nisar", [])) == 1)
+    check("an unreadable SAR search still lists the optical scenes (the SAR files, with "
+          "no search to name their scenes, are no rows)",
+          "sentinel2" in rows3 and not any(k.startswith("sar_") for k in rows3))
 
 check("an empty / missing folder is no tables, not an error",
       M.collect("") == {} and M.collect("/nonexistent/folder/x") == {})
@@ -505,24 +517,11 @@ with tempfile.TemporaryDirectory() as root:
     check("the shared folder's SAR is not read unless named",
           not any(k.startswith("sar_") for k in M.collect(proj, ev, viewer=fig)))
     used = M.collect(proj, ev, viewer=fig, layers=[lr, ic, mg, amp])
-    check("this event's S1, each dated scene once: the amplitude and the change maps' "
-          "names agree on 01-08, the multi-temporal map adds no undated pre scenes",
-          sar_rows(used, "sar_sentinel1") == [("before", "2099-01-08", NA),
-                                              ("after", "2099-01-20", NA)],
-          sar_rows(used, "sar_sentinel1"))
-    check("a merged asc+desc NISAR map lists its two dated scenes",
-          sar_rows(used, "sar_nisar") == [("before", "2099-01-06", NA),
-                                          ("after", "2099-01-22", NA)],
-          sar_rows(used, "sar_nisar"))
-    check("another event's SAR in the same shared folder stays out",
-          not any(d.startswith("2099-03") for k in ("sar_sentinel1", "sar_nisar")
-                  for _s, d, _i in sar_rows(used, k)))
-    check("another event's shared search.json gives no id and no search line",
-          all(r["scene_id"] == NA and r["_search"] == NA
-              for r in used.get("sar_sentinel1", [])))
-    check("every SAR row carries the Detection's event id",
-          all(r["event_id"] == ev for k in ("sar_sentinel1", "sar_nisar")
-              for r in used.get(k, [])))
+    # Their names date the scenes, but another event's search.json gives no ID, and
+    # a row is a scene someone can fetch again: none, rather than n/a rows (Ethan,
+    # 2026-12-01). The ID-bearing cases follow.
+    check("shared SAR whose scene IDs no search gives: no rows (not n/a ones)",
+          not any(k.startswith("sar_") for k in used), {k: sar_rows(used, k) for k in used})
 
     # Mt. Logan, 2026-12-01: the shared search was another event's, nearby. A
     # frame is the same frame whoever searched it, so the one covering a whole
@@ -553,24 +552,24 @@ with tempfile.TemporaryDirectory() as root:
               for r in lent.get("sar_sentinel1", [])))
     check("...nor its side: an amplitude after this event is 'after', whatever that "
           "search called it", s1([amp20]) == [("after", "2099-01-20", S1_20)], s1([amp20]))
-    check("without the files' extents nothing is lent", s1([amp], {}) == [
-        ("before", "2099-01-08", NA)])
+    check("without the files' extents nothing is lent, so no row", s1([amp], {}) == [])
     check("a frame elsewhere lends nothing",
-          s1([amp], {amp: (MINX + 5, MINY, MAXX + 5, MAXY)}) == [("before", "2099-01-08", NA)])
+          s1([amp], {amp: (MINX + 5, MINY, MAXX + 5, MAXY)}) == [])
     most = box_poly(MINX - 1, MINY - 1, MAXX - 0.1 * (MAXX - MINX), MAXY + 1)
     foreign(dict(sar_search["pre"][0], geometry=most))
     check("a frame holding the centre but not the whole file lends nothing (Logan's t123)",
-          s1([amp]) == [("before", "2099-01-08", NA)], s1([amp]))
+          s1([amp]) == [], s1([amp]))
     foreign(sar_search["pre"][0], dict(sar_search["pre"][0], id=S1_08[:-4] + "_twin_rtc"))
-    check("two frames of one pass that both cover it: no guess",
-          s1([amp]) == [("before", "2099-01-08", NA)], s1([amp]))
+    check("two frames of one pass that both cover it: no guess", s1([amp]) == [], s1([amp]))
     os.remove(amp20)
     write(os.path.join(sar, "search.json"), dict(sar_search, event_id=ev))
     trusted = M.collect(proj, ev, viewer=fig, layers=[lr, amp])
-    check("a shared search.json that names this event gives the scene id, once",
-          sar_rows(trusted, "sar_sentinel1") == [("before", "2099-01-08", S1_08),
-                                                 ("after", "2099-01-20", NA)],
+    check("a shared search.json that names this event gives the scene id, once; the "
+          "scene it does not list is no row",
+          sar_rows(trusted, "sar_sentinel1") == [("before", "2099-01-08", S1_08)],
           sar_rows(trusted, "sar_sentinel1"))
+    check("every SAR row carries the Detection's event id",
+          all(r["event_id"] == ev for r in trusted.get("sar_sentinel1", [])))
     check("a dNDSI layer from the shared folder uses both its scenes",
           ids(M.collect(proj, ev, layers=[dndsi]), "sentinel2") == [S2_A, S2_B])
     check("...and a single-side layer only its own",
@@ -580,9 +579,13 @@ with tempfile.TemporaryDirectory() as root:
     own_sar = os.path.join(proj, "sar")
     write(os.path.join(own_sar, "change", "S1_change_log-ratio_2099-01-08_to_2099-01-20"
                                           "_t160_VV_7x7_20m_lee5_rn_a8.tif"), "x")
+    check("the project's own change maps, with no search to name their scenes: no rows",
+          not any(k.startswith("sar_") for k in M.collect(proj, ev)))
+    write(os.path.join(own_sar, "search.json"),
+          dict(sar_search, event_id=ev, pre=[sar_search["pre"][0]], post=[s1_20]))
     check("the project's own change maps are listed without being named",
           sar_rows(M.collect(proj, ev), "sar_sentinel1")
-          == [("before", "2099-01-08", NA), ("after", "2099-01-20", NA)],
+          == [("before", "2099-01-08", S1_08), ("after", "2099-01-20", S1_20)],
           sar_rows(M.collect(proj, ev), "sar_sentinel1"))
 
 # ---------------------------------------------------------------- the page
