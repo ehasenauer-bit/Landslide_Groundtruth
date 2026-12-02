@@ -3562,6 +3562,7 @@ class LandslideDock(QgsDockWidget):
                 self._append_log(f"  {side} date(s): " + ", ".join(sorted(set(dates))))
         self._append_log("  clouds kept as acquired (no cloud masking)")
         self._append_log("=" * 52)
+        self._warn_dropped(result.get("dropped") or [])
         if sensor and sensor != "planet":
             warn = (f"Imagery source was {label} — NOT PlanetScope (~3 m). "
                     f"Small scars (smaller than ~50 m) may not resolve.")
@@ -3576,6 +3577,26 @@ class LandslideDock(QgsDockWidget):
             self.iface.messageBar().pushInfo(
                 "Landslide", f"Done — satellite used: {label} "
                              f"({npre} pre / {npost} post scenes).")
+
+    def _warn_dropped(self, dropped):
+        """Name every scene a Run was asked for but left out, by the date its row
+        showed: the layer files are named by the scenes actually composited, so
+        without this a ticked date could silently go missing from them."""
+        if not dropped:
+            return
+        from . import scene_manifest as sm
+        search = self._search_result or sm._load_json(
+            os.path.join(self.results_dir(), "search.json")) or {}
+        parts = []
+        for d in dropped:
+            when = (provenance.candidate(search, d.get("id")).get("date") or "")[:10]
+            parts.append(f"{d.get('side', '')} {when or d.get('id', '')}".strip())
+            self._append_log(f"  ⚠ left out: {d.get('side', '')} {when} "
+                             f"{d.get('id', '')} — {d.get('why', '')}")
+        self.iface.messageBar().pushWarning(
+            "Landslide", f"{len(dropped)} ticked scene(s) were left out of this Run, "
+            f"so the layers do not include them: {', '.join(parts)}. See the Run log "
+            f"for why; Search again to refresh the list.")
 
     # ---------- helpers ----------
     def _append_log(self, line):

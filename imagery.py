@@ -1083,7 +1083,12 @@ def _composite(items, lat, lon, radius_km, sensor):
         # offset PER SCENE — matched to the stack's time order — so a window that
         # straddles the 2022 boundary lands both sides on ONE reflectance scale
         # instead of showing the +0.1 step as spurious change (see _s2_boa_offset).
-        boa = xr.DataArray([_s2_boa_offset(it) for it in items],
+        # Matched by the stack's id coord, not by position in `items`: stackstac
+        # sorts by date, and hand-picked scenes arrive in table order (nearest the
+        # event first, so newest-first before it), which put one scene's offset
+        # on another date's pixels.
+        off = {it.id: _s2_boa_offset(it) for it in items}
+        boa = xr.DataArray([off[str(i)] for i in raw["id"].values],
                            coords={"time": raw.time}, dims="time")
         data = (raw + boa) / 10000.0
         data = data.assign_coords(band=["red", "nir", "green", "blue", "swir1", "swir2"])
@@ -1175,7 +1180,7 @@ def _item_dates(items):
 
 
 def _composite_result(pre_items, post_items, lat, lon, radius_km, sensor,
-                      fallback_note=None, auto_window=False):
+                      fallback_note=None, auto_window=False, dropped=None):
     """Composite the given pre/post items and derive the review products.
 
     Shared by the ranked search path and the manual-selection path so both produce
@@ -1184,7 +1189,13 @@ def _composite_result(pre_items, post_items, lat, lon, radius_km, sensor,
 
     One side may be empty (a hand-picked one-sided run — see fetch_event). That
     side's composite and NDVI/NDSI come back None, and so do the three change
-    rasters, which are differences and need both sides to exist."""
+    rasters, which are differences and need both sides to exist.
+
+    dropped: scenes the caller asked for but could not get (see fetch_event), as
+    dicts(id, side, why); the corrupt scenes dropped here are added, and the result
+    carries the list so the plugin can say which ticked scenes a Run left out."""
+    dropped = list(dropped or [])
+
     def usable(items, side):
         """(composite, items) with any corrupt scene dropped (see CorruptSceneError);
         re-raises only when that leaves the side empty."""
@@ -1198,6 +1209,8 @@ def _composite_result(pre_items, post_items, lat, lon, radius_km, sensor,
                   f"Planetary Computer (bands wrapped to 8 bits): {', '.join(e.ids)}")
             if not keep:
                 raise
+            dropped.extend(dict(id=i, side=side, why="corrupt on Planetary Computer")
+                           for i in e.ids)
             return _composite(keep, lat, lon, radius_km, sensor), keep
 
     pre, pre_items = usable(pre_items, "pre")
@@ -1230,7 +1243,7 @@ def _composite_result(pre_items, post_items, lat, lon, radius_km, sensor,
                 post_scenes=[i.id for i in post_items],
                 pre_dates=_item_dates(pre_items),
                 post_dates=_item_dates(post_items),
-                fallback_note=fallback_note)
+                fallback_note=fallback_note, dropped=dropped)
 
 
 def fetch_event(lat, lon, radius_km, event_time: dt.datetime,
@@ -1291,6 +1304,18 @@ def fetch_event(lat, lon, radius_km, event_time: dt.datetime,
             print(f"    [manual] requested scene IDs not all found in {coll} "
                   f"({len(pre_items)} pre, {len(post_items)} post)")
             return None
+        # A ticked ID the catalogue no longer returns (withdrawn, or reprocessed
+        # under a new ID since the Search) used to vanish without a word whenever
+        # another scene on its side resolved: the Run composited fewer dates than
+        # were ticked and named its files by those, so they no longer matched the
+        # rows you picked. Say which, and carry them to the plugin.
+        dropped = [dict(id=i, side=side, why=f"not found in {coll}")
+                   for side, ids, got in (("pre", pre_ids, pre_items),
+                                          ("post", post_ids, post_items))
+                   for i in (ids or []) if i not in {it.id for it in got}]
+        for d in dropped:
+            print(f"    [manual] !! {d['side']}: ticked scene {d['id']} {d['why']} — "
+                  f"left out of this run")
         sides = " + ".join(f"{len(i)} {s}" for s, i in
                            (("pre", pre_items), ("post", post_items)) if i)
         print(f"    [manual] compositing {sides} hand-picked {sensor} scene(s)")
@@ -1298,7 +1323,8 @@ def fetch_event(lat, lon, radius_km, event_time: dt.datetime,
             print(f"    [manual] one-sided run ({'post' if post_items else 'pre'} "
                   f"only) — dNDVI / dNDSI / dBrightness need both sides and are "
                   f"skipped")
-        return _composite_result(pre_items, post_items, lat, lon, radius_km, sensor)
+        return _composite_result(pre_items, post_items, lat, lon, radius_km, sensor,
+                                 dropped=dropped)
 
     # PlanetScope has been split out of this pipeline into the plugin's dedicated
     # PlanetScope tab (its own Data/Orders/Tiles system). This module now handles

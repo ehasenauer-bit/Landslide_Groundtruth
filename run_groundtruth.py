@@ -69,4 +69,7 @@ def process_one(ev, args):
         pre_dates=img.get("pre_dates"), post_dates=img.get("post_dates"),
         layers=layers, metadata=meta_path,
         fallback_note=img.get("fallback_note"),   # why PlanetScope wasn't used, if it fell back
+        # scenes asked for but left out (gone from the catalogue, or corrupt), as
+        # dicts(id, side, why): the plugin warns so the files' dates aren't a surprise
+        dropped=img.get("dropped") or [],
     )
