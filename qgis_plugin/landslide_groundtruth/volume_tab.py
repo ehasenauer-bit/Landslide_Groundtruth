@@ -442,13 +442,23 @@ class VolumeTab(QWidget):
             "assigned layer (a layer is measured by its largest polygon)."))
 
         form = QFormLayout()
-        self.name_edit = QLineEdit("slide 1")
+        # Named for the event: the Detection box's Event ID, kept on it when the
+        # origin time changes until a name of your own is typed (_follow_event_id).
+        self._event_id_seen = self._event_id()
+        self.name_edit = QLineEdit(self._event_id_seen)
+        self.name_edit.setPlaceholderText(self._event_id_seen)
         self.name_edit.setToolTip(
             "Label for this slide in its results row, the attributes Write to "
             "layer stamps and the centerline layer — and the start of the New "
             "outlines' file names. Measuring again under the same name replaces "
-            "the slide's row; a new name adds a row.")
+            "the slide's row; a new name adds a row.\n\n"
+            "Starts as the Event ID (YYYYMMDD_HHMM, from the Detection box) and "
+            "follows it when the origin time changes, until you type a name of "
+            "your own. Left blank, the Event ID is used.")
         form.addRow("Slide", self.name_edit)
+        det_id = getattr(self.dock, "det_id_edit", None)     # a bare test dock has none
+        if det_id is not None:
+            det_id.textChanged.connect(self._follow_event_id)
 
         # underscore-prefixed: these hold layer references, rebuilt from the
         # project on every refresh, so persisting them would only write project
@@ -519,6 +529,28 @@ class VolumeTab(QWidget):
         project.readProject.connect(self._project_changed)
         project.cleared.connect(self._project_changed)
         return box
+
+    def _event_id(self):
+        """The Detection box's Event ID (YYYYMMDD_HHMM UTC), or "" on a bare dock."""
+        w = getattr(self.dock, "det_id_edit", None)
+        return w.text().strip() if w is not None else ""
+
+    def _slide_name(self):
+        """The Slide field — the Event ID when it is left blank."""
+        return self.name_edit.text().strip() or self._event_id() or "slide"
+
+    def _follow_event_id(self, new_id):
+        """The Event ID changed (the origin time did): rename the slide with it
+        while the field still holds the previous ID or nothing. A name typed by
+        hand is left alone. A project's saved name is restored after the
+        Detection box, so an older project still opens on its own name."""
+        new_id = (new_id or "").strip()
+        if not new_id:
+            return
+        if self.name_edit.text().strip() in ("", self._event_id_seen):
+            self.name_edit.setText(new_id)
+        self.name_edit.setPlaceholderText(new_id)
+        self._event_id_seen = new_id
 
     def _role_row(self, role, combo):
         """[layer picker][New][Draw] for one outline role."""
@@ -1007,7 +1039,7 @@ class VolumeTab(QWidget):
                 level=Qgis.MessageLevel.Warning)
             return
 
-        slide = self.name_edit.text().strip() or "slide"
+        slide = self._slide_name()
         safe = re.sub(r"[^A-Za-z0-9_-]+", "_", slide).strip("_") or "slide"
         name = f"{slide} {suffix}"
         path = os.path.join(out_dir, f"{safe}_{stem}.gpkg")
@@ -1496,7 +1528,7 @@ class VolumeTab(QWidget):
         else:
             out_feat, out_layer, out_role = best_feat, best_layer, "source"
         row = {
-            "name": self.name_edit.text().strip() or "slide",
+            "name": self._slide_name(),
             "material": self._material(),
             "material_label": self.material_combo.currentText(),
             "a_total": a_total,

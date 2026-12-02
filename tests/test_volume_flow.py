@@ -186,6 +186,44 @@ vol._help_btn.setChecked(False)
 check("live warnings are not help text", vol.vol_warn_lbl not in vol._help_labels
       and vol.role_lbl not in vol._help_labels)
 
+print("\n=== the slide is named for the event ===")
+from qgis.PyQt.QtCore import QDateTime
+from landslide_groundtruth import project_state as PS
+
+
+def _origin(iso):
+    dock.det_time_edit.setDateTime(QDateTime.fromString(iso, "yyyy-MM-dd HH:mm:ss"))
+
+
+check(f"a new project's slide is the Event ID, not “slide 1” ({vol.name_edit.text()!r})",
+      vol.name_edit.text() == dock.det_id_edit.text() != "")
+_origin("2026-08-08 13:00:00")
+check("changing the origin time renames the slide with the Event ID",
+      vol.name_edit.text() == "20260808_1300")
+vol.name_edit.setText("Iliamna")
+_origin("2026-08-08 13:01:00")
+check("a name typed by hand is kept when the Event ID changes",
+      vol.name_edit.text() == "Iliamna")
+vol.name_edit.setText("")
+check("left blank, the Event ID is used (and shown as the placeholder)",
+      vol._slide_name() == "20260808_1301"
+      and vol.name_edit.placeholderText() == "20260808_1301")
+_origin("2026-08-08 13:00:00")
+check("a blank field takes the next Event ID", vol.name_edit.text() == "20260808_1300")
+# A project saved before this change holds "slide 1", with outlines named for it.
+# The Detection box is restored first, so the slide follows its ID — then the
+# project's own name lands on top.
+project.writeEntry(PS.SCOPE, "det_time_edit", "2026-07-01T10:20:00")
+project.writeEntry(PS.SCOPE, "volume/name_edit", "slide 1")
+dock.project_state._restore_now()
+check(f"an older project opens on its own saved name ({vol.name_edit.text()!r})",
+      vol.name_edit.text() == "slide 1" and dock.det_id_edit.text() == "20260701_1020")
+for _k in ("det_time_edit", "volume/name_edit"):
+    project.removeEntry(PS.SCOPE, _k)
+dock.project_state._restore_now()          # no plugin state: File > New
+check("a project without plugin state is back on the Event ID",
+      vol.name_edit.text() == dock.det_id_edit.text() != "slide 1")
+
 
 def poly(name, wkt):
     lyr = QgsVectorLayer("Polygon?crs=EPSG:3338", name, "memory")
