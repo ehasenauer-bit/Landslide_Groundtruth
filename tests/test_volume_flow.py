@@ -90,7 +90,7 @@ QgsSettings().setValue(VT.HELP_SETTING, False)
 
 from landslide_groundtruth.dock import LandslideDock
 dock = LandslideDock(FakeIface())
-# Draw centerline writes gpkg_files/landslide_centerlines.gpkg into the results
+# Draw centerline writes gpkg_files/<Event ID>_centerline.gpkg into the results
 # folder — a throwaway one here, never a real project or the Documents folder.
 import tempfile
 RESULTS = tempfile.mkdtemp(prefix="volume flow ")
@@ -187,7 +187,7 @@ check("live warnings are not help text", vol.vol_warn_lbl not in vol._help_label
       and vol.role_lbl not in vol._help_labels)
 
 print("\n=== the slide is named for the event ===")
-from qgis.PyQt.QtCore import QDateTime
+from qgis.PyQt.QtCore import QDateTime, Qt
 from landslide_groundtruth import project_state as PS
 
 
@@ -195,29 +195,54 @@ def _origin(iso):
     dock.det_time_edit.setDateTime(QDateTime.fromString(iso, "yyyy-MM-dd HH:mm:ss"))
 
 
+from qgis.PyQt.QtTest import QTest
+
+
+def _type(text):
+    """Into the Slide field as a person does: select all, then type over it."""
+    vol.name_edit.selectAll()
+    QTest.keyClick(vol.name_edit, Qt.Key.Key_Backspace)
+    if text:
+        QTest.keyClicks(vol.name_edit, text)
+
+
 check(f"a new project's slide is the Event ID, not “slide 1” ({vol.name_edit.text()!r})",
       vol.name_edit.text() == dock.det_id_edit.text() != "")
 _origin("2026-08-08 13:00:00")
 check("changing the origin time renames the slide with the Event ID",
       vol.name_edit.text() == "20260808_1300")
-vol.name_edit.setText("Iliamna")
+_type("Iliamna")
 _origin("2026-08-08 13:01:00")
 check("a name typed by hand is kept when the Event ID changes",
       vol.name_edit.text() == "Iliamna")
-vol.name_edit.setText("")
+_type("")
+check("cleared by hand it stays blank while you type (not refilled)",
+      vol.name_edit.text() == "")
 check("left blank, the Event ID is used (and shown as the placeholder)",
       vol._slide_name() == "20260808_1301"
       and vol.name_edit.placeholderText() == "20260808_1301")
 _origin("2026-08-08 13:00:00")
 check("a blank field takes the next Event ID", vol.name_edit.text() == "20260808_1300")
-# A project saved before this change holds "slide 1", with outlines named for it.
-# The Detection box is restored first, so the slide follows its ID — then the
-# project's own name lands on top.
-project.writeEntry(PS.SCOPE, "det_time_edit", "2026-07-01T10:20:00")
-project.writeEntry(PS.SCOPE, "volume/name_edit", "slide 1")
-dock.project_state._restore_now()
-check(f"an older project opens on its own saved name ({vol.name_edit.text()!r})",
-      vol.name_edit.text() == "slide 1" and dock.det_id_edit.text() == "20260701_1020")
+
+
+def _open_saved(name):
+    """A project saved with origin 2026-07-01 10:20 UTC and this Slide name."""
+    project.writeEntry(PS.SCOPE, "det_time_edit", "2026-07-01T10:20:00")
+    project.writeEntry(PS.SCOPE, "volume/name_edit", name)
+    dock.project_state._restore_now()
+    return vol.name_edit.text()
+
+
+# The Detection box is restored BEFORE the Slide field, so the saved name lands
+# last; following only "the previous ID" left these stuck on it.
+got = _open_saved("slide 1")
+check(f"a project saved under the old “slide 1” opens on its Event ID ({got!r})",
+      got == "20260701_1020" == dock.det_id_edit.text())
+got = _open_saved("20261202_1100")       # the minute the dock was opened, saved
+check(f"a project saved under a stale Event ID opens on its own ({got!r})",
+      got == "20260701_1020")
+got = _open_saved("Iliamna")
+check(f"a project saved under a name of its own keeps it ({got!r})", got == "Iliamna")
 for _k in ("det_time_edit", "volume/name_edit"):
     project.removeEntry(PS.SCOPE, _k)
 dock.project_state._restore_now()          # no plugin state: File > New
@@ -276,8 +301,11 @@ vol._draw_centerline()
 check(f"length {c.get('length')} m, in the table too",
       c.get("length") and c.get("cl_fid") is not None
       and vol.table.item(0, VT.TABLE_COLS.index("Length (m)")).text() != "—")
-check("and saved as gpkg_files/landslide_centerlines.gpkg in the results folder",
-      os.path.isfile(os.path.join(RESULTS, "gpkg_files", "landslide_centerlines.gpkg")))
+_cl_file = f"{dock.det_id_edit.text()}_centerline.gpkg"
+check(f"and saved as gpkg_files/{_cl_file} in the results folder — the Event ID's name",
+      os.path.isfile(os.path.join(RESULTS, "gpkg_files", _cl_file))
+      and not os.path.exists(os.path.join(RESULTS, "gpkg_files", "landslide_centerlines.gpkg"))
+      and vol._existing_centerline_layer().name() == f"{dock.det_id_edit.text()} centerline")
 
 print("\n=== re-measuring the same slide replaces its row and keeps the centerline ===")
 vol.material_combo.setCurrentIndex(vol.material_combo.findText("Soil"))

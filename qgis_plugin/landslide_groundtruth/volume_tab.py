@@ -107,13 +107,21 @@ def _utm_epsg(lat, lon):
 # in shp_files/, where their .qgz still finds them.
 GPKG_DIR = "gpkg_files"
 
-# Layer the derived centerlines are collected in, saved as
-# gpkg_files/landslide_centerlines.gpkg. Reused across slides (looked up by name
-# if its id goes stale) so a project keeps one tidy layer rather than one per
-# measurement — and a file, not a scratch layer, so the lines survive closing
-# QGIS like the outlines they were spined from.
+# The derived centerlines are collected in one file per event, named for the
+# Detection box's Event ID: gpkg_files/<Event ID>_centerline.gpkg, layer
+# “<Event ID> centerline” (since 2026-12-02; Ethan asked). Reused across slides
+# (found by its file name if its id goes stale) so a project keeps one tidy layer
+# rather than one per measurement — and a file, not a scratch layer, so the lines
+# survive closing QGIS like the outlines they were spined from. Before that it
+# was gpkg_files/landslide_centerlines.gpkg, layer “Landslide centerlines”; those
+# names are kept for older layers and a dock with no Event ID.
 CENTERLINE_LAYER = "Landslide centerlines"
 CENTERLINE_FILE = "landslide_centerlines"
+CENTERLINE_SUFFIX = "centerline"
+
+# A Slide name that only stands in for the Event ID (VolumeTab._sync_slide_name):
+# blank, the old "slide 1" default, or an Event ID (YYYYMMDD_HHMM).
+_STAND_IN_SLIDE = re.compile(r"(slide 1|\d{8}_\d{4})?", re.IGNORECASE)
 
 # Whether the explanatory text is showing. Per user, not per project: it is about
 # how well you know the tab, not about the slide — so QgsSettings, not the .qgz.
@@ -442,23 +450,24 @@ class VolumeTab(QWidget):
             "assigned layer (a layer is measured by its largest polygon)."))
 
         form = QFormLayout()
-        # Named for the event: the Detection box's Event ID, kept on it when the
-        # origin time changes until a name of your own is typed (_follow_event_id).
-        self._event_id_seen = self._event_id()
-        self.name_edit = QLineEdit(self._event_id_seen)
-        self.name_edit.setPlaceholderText(self._event_id_seen)
+        # Named for the event: the Detection box's Event ID (_sync_slide_name).
+        self.name_edit = QLineEdit(self._event_id())
+        self.name_edit.setPlaceholderText(self._event_id())
         self.name_edit.setToolTip(
             "Label for this slide in its results row, the attributes Write to "
-            "layer stamps and the centerline layer — and the start of the New "
+            "layer stamps and the centerline — and the start of the New "
             "outlines' file names. Measuring again under the same name replaces "
             "the slide's row; a new name adds a row.\n\n"
-            "Starts as the Event ID (YYYYMMDD_HHMM, from the Detection box) and "
-            "follows it when the origin time changes, until you type a name of "
-            "your own. Left blank, the Event ID is used.")
+            "The Event ID from the Detection box (YYYYMMDD_HHMM), kept on it "
+            "when the origin time changes; a project saved under “slide 1” "
+            "opens on it too. A name you type yourself is kept. Left blank, the "
+            "Event ID is used.")
         form.addRow("Slide", self.name_edit)
         det_id = getattr(self.dock, "det_id_edit", None)     # a bare test dock has none
         if det_id is not None:
-            det_id.textChanged.connect(self._follow_event_id)
+            det_id.textChanged.connect(self._on_event_id_changed)
+        # a project's saved name lands here by setText (project_state.restore)
+        self.name_edit.textChanged.connect(self._on_slide_text)
 
         # underscore-prefixed: these hold layer references, rebuilt from the
         # project on every refresh, so persisting them would only write project
@@ -539,18 +548,31 @@ class VolumeTab(QWidget):
         """The Slide field — the Event ID when it is left blank."""
         return self.name_edit.text().strip() or self._event_id() or "slide"
 
-    def _follow_event_id(self, new_id):
-        """The Event ID changed (the origin time did): rename the slide with it
-        while the field still holds the previous ID or nothing. A name typed by
-        hand is left alone. A project's saved name is restored after the
-        Detection box, so an older project still opens on its own name."""
-        new_id = (new_id or "").strip()
-        if not new_id:
+    def _sync_slide_name(self):
+        """Put the Event ID in the Slide field unless it holds a name of its own.
+
+        Stand-ins are replaced: blank, the “slide 1” every project started on
+        before 2026-12-02, and any Event ID — a stale one included, from before
+        the origin time was corrected or from the minute the dock was opened.
+        Following only "the previous ID" was not enough: a project restores its
+        saved name AFTER the Detection box, so a saved “slide 1” or old ID
+        stuck there for good and the slide never took the event's ID."""
+        eid = self._event_id()
+        if not eid:
             return
-        if self.name_edit.text().strip() in ("", self._event_id_seen):
-            self.name_edit.setText(new_id)
-        self.name_edit.setPlaceholderText(new_id)
-        self._event_id_seen = new_id
+        self.name_edit.setPlaceholderText(eid)
+        cur = self.name_edit.text().strip()
+        if cur != eid and _STAND_IN_SLIDE.fullmatch(cur):
+            self.name_edit.setText(eid)
+
+    def _on_event_id_changed(self, *_):
+        self._sync_slide_name()
+
+    def _on_slide_text(self, *_):
+        """Only text set in code — a project's saved name being restored. While
+        you type, or after you clear the field by hand, it is yours."""
+        if not self.name_edit.isModified():
+            self._sync_slide_name()
 
     def _role_row(self, role, combo):
         """[layer picker][New][Draw] for one outline role."""
@@ -1298,8 +1320,9 @@ class VolumeTab(QWidget):
         v.addWidget(self._help(
             "Derives the medial-axis spine of the chosen outline (the total "
             "landslide outline by default) — it follows the slide's bends "
-            f"instead of cutting across them — into “{CENTERLINE_LAYER}”, saved "
-            f"as {GPKG_DIR}/{CENTERLINE_FILE}.gpkg in the project's folder and "
+            "instead of cutting across them — into “<Event ID> centerline”, "
+            f"saved as {GPKG_DIR}/<Event ID>_{CENTERLINE_SUFFIX}.gpkg in the "
+            "project's folder (the Event ID from the Detection box) and "
             "left in edit mode so you can trim the ends with the Vertex Tool. "
             "Re-measure afterwards to pick up your edits, and save them to keep "
             "them in the file. With an elevation "
@@ -1341,7 +1364,8 @@ class VolumeTab(QWidget):
         self.centerline_btn.setToolTip(
             "Derive the runout centerline for the measured slide, spined from the "
             "outline above, and save it to "
-            f"{GPKG_DIR}/{CENTERLINE_FILE}.gpkg in this project's folder — one "
+            f"{GPKG_DIR}/<Event ID>_{CENTERLINE_SUFFIX}.gpkg in this project's "
+            "folder, named for the Detection box's Event ID — one "
             "file holds every slide's centerline. Enabled after a successful "
             "Measure.")
         self.centerline_btn.clicked.connect(self._draw_centerline)
@@ -1844,7 +1868,7 @@ class VolumeTab(QWidget):
         path = cl_layer.source().split("|", 1)[0]
         self._append_log(
             f"Centerline ({method}) = {_fmt(length)} m, saved to {path} "
-            f"(“{CENTERLINE_LAYER}”, feature {self._cl_fid}).")
+            f"(“{cl_layer.name()}”, feature {self._cl_fid}).")
         if method == "straight major axis":
             self._append_log(
                 "The medial-axis skeleton degenerated (very narrow or very "
@@ -2200,19 +2224,48 @@ class VolumeTab(QWidget):
             return crs
         return QgsCoordinateReferenceSystem("EPSG:4326")
 
-    def _existing_centerline_layer(self):
-        """The project's centerline layer, or None. A memory layer of that name
-        — the scratch layer older versions made, which an old project reopens
-        empty — doesn't count: the lines go to the file now."""
+    def _centerline_names(self):
+        """(file stem, layer name) for this event's centerlines:
+        ('20260808_1300_centerline', '20260808_1300 centerline'), from the
+        Detection box's Event ID; the old fixed names on a dock without one."""
+        eid = self._event_id()
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "_", eid).strip("_")
+        if not safe:
+            return CENTERLINE_FILE, CENTERLINE_LAYER
+        return f"{safe}_{CENTERLINE_SUFFIX}", f"{eid} {CENTERLINE_SUFFIX}"
+
+    def _is_event_centerline(self, layer):
+        """True when `layer` reads this event's centerline file:
+        <Event ID>_centerline.gpkg, or the _2, _3 … it stepped to past a foreign
+        file of that name. A memory layer — the scratch layer older versions
+        made, which an old project reopens empty — never counts."""
+        if (not isinstance(layer, QgsVectorLayer) or layer.providerType() == "memory"
+                or not self._is_centerline_file(layer)):
+            return False
+        stem = self._centerline_names()[0]
+        base = os.path.basename(layer.source().split("|", 1)[0])
+        return re.fullmatch(re.escape(stem) + r"(_\d+)?\.gpkg", base,
+                            re.IGNORECASE) is not None
+
+    def _event_centerline_layer(self):
+        """This event's centerline layer if the project holds it, else None:
+        the one last drawn into when it is still this event's, then any layer
+        reading the event's file."""
         project = QgsProject.instance()
-        layer = project.mapLayer(self._cl_layer_id) if self._cl_layer_id else None
-        if layer is not None:
-            return layer
-        for lyr in project.mapLayersByName(CENTERLINE_LAYER):
-            if isinstance(lyr, QgsVectorLayer) and lyr.providerType() != "memory":
+        last = project.mapLayer(self._cl_layer_id) if self._cl_layer_id else None
+        for lyr in [last, *project.mapLayers().values()]:
+            if lyr is not None and self._is_event_centerline(lyr):
                 self._cl_layer_id = lyr.id()
                 return lyr
         return None
+
+    def _existing_centerline_layer(self):
+        """The layer holding the current slide's centerline — the one last drawn
+        into this session, even if the Event ID has changed since — else this
+        event's centerline layer, or None."""
+        layer = (QgsProject.instance().mapLayer(self._cl_layer_id)
+                 if self._cl_layer_id else None)
+        return layer if layer is not None else self._event_centerline_layer()
 
     @staticmethod
     def _is_centerline_file(layer):
@@ -2224,17 +2277,17 @@ class VolumeTab(QWidget):
                 and layer.fields().indexOf("length_m") >= 0)
 
     def _centerline_layer(self, crs):
-        """The project's centerline layer —
-        gpkg_files/landslide_centerlines.gpkg — created on first use.
+        """The layer a new centerline is drawn into —
+        gpkg_files/<Event ID>_centerline.gpkg — created on first use.
 
         When the file is already there but not in the project (removed from
         the Layers panel, or written by another project in this folder) it is
         loaded and added to, not written over: it holds earlier slides' lines.
         A file of that name that isn't one of ours is left alone and the name
-        steps up instead. A project that already holds a centerline layer keeps
-        adding to it, even an older project's shapefile, so one project's lines
-        stay in one file."""
-        layer = self._existing_centerline_layer()
+        steps up instead. Any other centerline layer the project holds — an
+        older project's landslide_centerlines file, or another Event ID's — is
+        left as it was; the log says so."""
+        layer = self._event_centerline_layer()
         if layer is not None:
             return layer
         out_dir = self._outline_dir()
@@ -2246,16 +2299,19 @@ class VolumeTab(QWidget):
                 level=Qgis.MessageLevel.Warning)
             return None
 
-        path = os.path.join(out_dir, f"{CENTERLINE_FILE}.gpkg")
+        stem, base_name = self._centerline_names()
+        path = os.path.join(out_dir, f"{stem}.gpkg")
+        name = base_name
         n = 1
         layer = None
         while os.path.exists(path):
-            found = QgsVectorLayer(self._gpkg_uri(path), CENTERLINE_LAYER, "ogr")
+            found = QgsVectorLayer(self._gpkg_uri(path), name, "ogr")
             if self._is_centerline_file(found):
                 layer = found
                 break
             n += 1
-            path = os.path.join(out_dir, f"{CENTERLINE_FILE}_{n}.gpkg")
+            path = os.path.join(out_dir, f"{stem}_{n}.gpkg")
+            name = f"{base_name} {n}"
 
         if layer is not None:
             self._append_log(
@@ -2263,7 +2319,7 @@ class VolumeTab(QWidget):
                 f"({layer.featureCount()} line(s) already in it).")
         else:
             scratch = QgsVectorLayer(
-                f"LineString?crs={crs.authid()}", CENTERLINE_LAYER, "memory")
+                f"LineString?crs={crs.authid()}", name, "memory")
             if not scratch.isValid():
                 self._append_log("Could not create the centerline layer.")
                 return None
@@ -2279,7 +2335,7 @@ class VolumeTab(QWidget):
             scratch.updateFields()
             if not self._write_gpkg(scratch, path):
                 return None
-            layer = QgsVectorLayer(self._gpkg_uri(path), CENTERLINE_LAYER, "ogr")
+            layer = QgsVectorLayer(self._gpkg_uri(path), name, "ogr")
             if not layer.isValid():
                 self._notify(
                     f"Wrote {path} but QGIS could not load it back.",
@@ -2291,11 +2347,19 @@ class VolumeTab(QWidget):
                 layer.setRenderer(QgsSingleSymbolRenderer(symbol))
             self._store_style(layer, path)
             self._append_log(f"Created the centerline file {path}.")
-        if any(l.providerType() == "memory"
-               for l in QgsProject.instance().mapLayersByName(CENTERLINE_LAYER)):
-            self._append_log(
-                f"The older scratch layer “{CENTERLINE_LAYER}” is left as it "
-                "was; new centerlines go to the file.")
+        for old in QgsProject.instance().mapLayers().values():
+            if not isinstance(old, QgsVectorLayer) or old.id() == layer.id():
+                continue
+            if old.providerType() == "memory" and old.name() == CENTERLINE_LAYER:
+                self._append_log(
+                    f"The older scratch layer “{CENTERLINE_LAYER}” is left as it "
+                    "was; new centerlines go to the file.")
+            elif old.providerType() != "memory" and self._is_centerline_file(old):
+                self._append_log(
+                    f"The other centerline layer “{old.name()}” "
+                    f"({os.path.basename(old.source().split('|', 1)[0])}) is left "
+                    f"as it was; new centerlines go to {os.path.basename(path)}, "
+                    "named for the Event ID.")
         lg.add_to_group(layer, "Volume")
         self._cl_layer_id = layer.id()
         return layer
