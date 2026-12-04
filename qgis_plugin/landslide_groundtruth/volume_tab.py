@@ -2487,36 +2487,70 @@ class VolumeTab(QWidget):
         location-error row."""
         return self._outline_centroid(("total", "best"))
 
+    def landslide_bounds(self):
+        """(min_lat, min_lon, max_lat, max_lon, role) of the whole landslide in
+        EPSG:4326 — the same outline landslide_centre() reads (TOTAL, else the
+        source scar's) — or five Nones without either. For the 3D viewer's
+        'Fit to Total Area outline', which sizes the terrain fetch to it."""
+        try:
+            from qgis.core import QgsGeometry
+            geom, src, role = self._outline_geom(("total", "best"))
+            if geom is None:
+                return None, None, None, None, None
+            geom = QgsGeometry(geom)              # transform a copy, in place
+            ct = self._to_wgs84(src)
+            if ct is not None:
+                geom.transform(ct)
+            box = geom.boundingBox()
+            if box.isNull():
+                return None, None, None, None, None
+            return (box.yMinimum(), box.xMinimum(), box.yMaximum(),
+                    box.xMaximum(), role)
+        except Exception:
+            return None, None, None, None, None
+
+    @staticmethod
+    def _to_wgs84(src):
+        """Transform from `src` to EPSG:4326, or None when none is needed."""
+        from qgis.core import (QgsCoordinateReferenceSystem,
+                               QgsCoordinateTransform, QgsProject)
+        dst = QgsCoordinateReferenceSystem("EPSG:4326")
+        if src.isValid() and src != dst:
+            return QgsCoordinateTransform(src, dst, QgsProject.instance())
+        return None
+
+    def _outline_geom(self, roles):
+        """(geometry, crs, role) of the first assigned role layer — its
+        selected polygons, else all of them, combined — or (None, None, None)."""
+        lyr = role = None
+        for r in roles:
+            lyr = self._role_layer(r)
+            if lyr is not None:
+                role = r
+                break
+        if lyr is None:
+            return None, None, None
+        feats = list(lyr.getSelectedFeatures()) or list(lyr.getFeatures())
+        geom = None
+        for f in feats:
+            g = f.geometry()
+            if g is None or g.isEmpty():
+                continue
+            geom = g if geom is None else geom.combine(g)
+        if geom is None:
+            return None, None, None
+        return geom, lyr.crs(), role
+
     def _outline_centroid(self, roles):
         """(lat, lon, role) of the first assigned role layer's centroid."""
         try:
-            from qgis.core import (QgsCoordinateReferenceSystem,
-                                   QgsCoordinateTransform, QgsProject)
-            lyr = role = None
-            for r in roles:
-                lyr = self._role_layer(r)
-                if lyr is not None:
-                    role = r
-                    break
-            if lyr is None:
-                return None, None, None
-            feats = list(lyr.getSelectedFeatures()) or list(lyr.getFeatures())
-            if not feats:
-                return None, None, None
-            geom = None
-            for f in feats:
-                g = f.geometry()
-                if g is None or g.isEmpty():
-                    continue
-                geom = g if geom is None else geom.combine(g)
+            geom, src, role = self._outline_geom(roles)
             if geom is None:
                 return None, None, None
             c = geom.centroid().asPoint()
-            src = lyr.crs()
-            dst = QgsCoordinateReferenceSystem("EPSG:4326")
-            if src.isValid() and src != dst:
-                c = QgsCoordinateTransform(
-                    src, dst, QgsProject.instance()).transform(c)
+            ct = self._to_wgs84(src)
+            if ct is not None:
+                c = ct.transform(c)
             return c.y(), c.x(), role
         except Exception:
             return None, None, None

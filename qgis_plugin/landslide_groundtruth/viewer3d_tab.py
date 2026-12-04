@@ -138,6 +138,29 @@ SEARCH_POST_DAYS = 3650
 # sides carry DIFFERENT dates by definition and would otherwise never match.
 _DATE_TAG_RE = re.compile(r"_\d{4}-\d{2}-\d{2}(?:_to_\d{4}-\d{2}-\d{2})?(?=_|$)")
 
+# Terrain 'Fit to Total Area outline' keeps past the outline on its tighter
+# side, in km (Ethan, 2026-12-04: "roughly 0.2 km extra").
+FIT_PAD_KM = 0.2
+
+
+def fit_aoi(min_lat, min_lon, max_lat, max_lon, pad_km=FIT_PAD_KM):
+    """(lat, lon, radius_km) whose terrain square holds the lat/lon box
+    with `pad_km` to spare on its tighter axis (more on the other).
+
+    The Search radius is a HALF-WIDTH, not a circle: the DEM search
+    (imagery._bbox) and the warp (_warp_selected_strip) both fetch
+    lat ± r/111.32 by lon ± r/(111.32·cos lat), so this uses the same
+    degrees-to-km. Centred on the box's middle, not the outline's centroid:
+    a long runout pulls the centroid toward its wide end, and the square would
+    grow to reach the far one. Rounded UP to the radius box's 0.01 km so the
+    rounding never eats into the margin."""
+    lat = (min_lat + max_lat) / 2.0
+    lon = (min_lon + max_lon) / 2.0
+    half_ns = (max_lat - min_lat) / 2.0 * 111.32
+    half_ew = (max_lon - min_lon) / 2.0 * 111.32 * math.cos(math.radians(lat))
+    radius = math.ceil((max(half_ns, half_ew) + pad_km) * 100.0) / 100.0
+    return lat, lon, radius
+
 
 class Viewer3DTab(QWidget):
     def __init__(self, dock):
@@ -231,8 +254,10 @@ class Viewer3DTab(QWidget):
         form.addRow("Latitude", self.lat_edit)
         form.addRow("Longitude", self.lon_edit)
         self.radius_spin.setToolTip(
-            "Half-width of the terrain to fetch around the epicentre. 'Use it in "
-            "every tab' in the Detection box sets this to 15 km.")
+            "Half-width of the square of terrain to fetch around the latitude/"
+            "longitude above. 'Use it in every tab' in the Detection box sets this "
+            "to 15 km around the epicentre; 'Fit to Total Area outline' sizes it "
+            f"to the slide plus {FIT_PAD_KM:g} km.")
         # Search radius stays in the event box (Ethan, 2026-11-11): it is the AOI.
         form.addRow("Search radius", self.radius_spin)
         form.addRow("Event time (UTC)", self.dt_edit)
@@ -240,7 +265,19 @@ class Viewer3DTab(QWidget):
         # "&&": a single & is a Qt mnemonic marker and renders as "location _date"
         copy_btn = QPushButton("Copy location && date from Sentinel-2 / Landsat tab")
         copy_btn.clicked.connect(self._copy_from_main)
-        form.addRow(copy_btn)
+        self.fit_btn = QPushButton("Fit to Total Area outline")
+        self.fit_btn.setToolTip(
+            "Centre the terrain on the Volume from area tab's Total area outline "
+            "and set the Search radius so the fetched square holds all of it with "
+            f"{FIT_PAD_KM:g} km to spare (the Source (best) outline when no total "
+            "is drawn). Changes latitude, longitude and radius only, not the time. "
+            "Then Fetch / build terrain.")
+        self.fit_btn.clicked.connect(self._fit_to_outline)
+        # FlowRow so both labels stay whole in a narrow dock
+        event_btns = FlowRow()
+        event_btns.addWidget(copy_btn)
+        event_btns.addWidget(self.fit_btn)
+        form.addRow(event_btns)
         root.addWidget(event_frame)
 
         # --- terrain group -------------------------------------------------
@@ -592,6 +629,42 @@ class Viewer3DTab(QWidget):
         self.lon_edit.setText(d.lon_edit.text())
         self.radius_spin.setValue(d.radius_spin.value())
         self.dt_edit.setDateTime(d.dt_edit.dateTime())
+
+    def _fit_to_outline(self):
+        """Centre the terrain on the Volume tab's Total area outline and size
+        the Search radius to hold it, + FIT_PAD_KM (see fit_aoi)."""
+        vt = getattr(self.dock, "volume_tab", None)
+        if vt is None or not hasattr(vt, "landslide_bounds"):
+            self._warn("The Volume from area tab is not available.")
+            return
+        min_lat, min_lon, max_lat, max_lon, role = vt.landslide_bounds()
+        if role is None:
+            self._warn("No landslide outline in the Volume from area tab — draw "
+                       "or assign the Total area outline there first.")
+            return
+        lat, lon, radius = fit_aoi(min_lat, min_lon, max_lat, max_lon)
+        top = self.radius_spin.maximum()
+        if radius > top:
+            self._warn(f"That outline needs a {radius:.1f} km radius; this tab "
+                       f"fetches at most {top:g} km. Nothing changed.")
+            return
+        self.lat_edit.setText(f"{lat:.6f}")
+        self.lon_edit.setText(f"{lon:.6f}")
+        self.radius_spin.setValue(radius)
+        ns = (max_lat - min_lat) * 111.32
+        ew = (max_lon - min_lon) * 111.32 * math.cos(math.radians(lat))
+        what = ("Total area outline" if role == "total"
+                else "Source (best) outline (no Total area drawn)")
+        self._log(f"Fitted the terrain to the {what}: {ew:.2f} km E–W × "
+                  f"{ns:.2f} km N–S, centred at {lat:.6f}, {lon:.6f}; Search "
+                  f"radius {radius:.2f} km (+{FIT_PAD_KM:g} km). Press Fetch / "
+                  f"build terrain to fetch it.")
+        msg = (f"Terrain fitted to the {what}: radius {radius:.2f} km. "
+               f"Fetch / build terrain to fetch it.")
+        if role == "total":
+            self.iface.messageBar().pushInfo("3D viewer", msg)
+        else:
+            self._warn(msg)
 
     def _on_source_changed(self):
         auto = self.source_combo.currentData() == "arcticdem"
