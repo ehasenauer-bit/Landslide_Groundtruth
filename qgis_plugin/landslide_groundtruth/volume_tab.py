@@ -18,9 +18,11 @@ project is the normal case:
             The total outline gives the implied mean depth (Larsen ÷ total
             area), the centerline and the feature Write to layer stamps.
   Centerline & drop  A medial-axis centerline of the total outline (see
-            centerline.py) and, with an elevation raster assigned, the crown-to-
-            toe fall height and travel angle read along it. A HILLSHADE is
-            shading (0-255), not elevation, so a byte raster is refused.
+            centerline.py), or a line already in the project picked under
+            "Centerline layer", and, with an elevation raster assigned, the
+            crown-to-toe fall height and travel angle read along it. A
+            HILLSHADE is shading (0-255), not elevation, so a byte raster is
+            refused.
   Write to layer  Stamps every number onto the TOTAL outline's own feature;
             Copy results puts the table on the clipboard.
   Results / Log  The row table (one row per slide name: re-measuring a slide
@@ -107,17 +109,32 @@ def _utm_epsg(lat, lon):
 # in shp_files/, where their .qgz still finds them.
 GPKG_DIR = "gpkg_files"
 
-# The derived centerlines are collected in one file per event, named for the
-# Detection box's Event ID: gpkg_files/<Event ID>_centerline.gpkg, layer
-# “<Event ID> centerline” (since 2026-12-02; Ethan asked). Reused across slides
-# (found by its file name if its id goes stale) so a project keeps one tidy layer
-# rather than one per measurement — and a file, not a scratch layer, so the lines
-# survive closing QGIS like the outlines they were spined from. Before that it
-# was gpkg_files/landslide_centerlines.gpkg, layer “Landslide centerlines”; those
-# names are kept for older layers and a dock with no Event ID.
+# A drawn centerline goes in a file named for the slide — the Outlines box's
+# Slide field: gpkg_files/<Slide>_centerline.gpkg, layer “<Slide>_centerline”
+# (since 2026-12-08; Ethan asked). The Slide is the Event ID unless renamed.
+# Drawn again, the slide's line is added to that file, never written over it —
+# and a file, not a scratch layer, so the lines survive closing QGIS like the
+# outlines they were spined from. From 2026-12-02 the file was per EVENT,
+# <Event ID>_centerline.gpkg, layer “<Event ID> centerline”: the same file
+# whenever the Slide is the Event ID, so it is reused (and renamed, and restyled
+# if it still has its old red look). Before that it was
+# gpkg_files/landslide_centerlines.gpkg, layer “Landslide centerlines” — those
+# names are kept to recognise older layers.
 CENTERLINE_LAYER = "Landslide centerlines"
 CENTERLINE_FILE = "landslide_centerlines"
 CENTERLINE_SUFFIX = "centerline"
+
+# How a drawn centerline looks: black round-capped dashes, 0.66 mm — copied from
+# Ethan's own centerline style on Mt. Whiterspoon (2026-12-08). Before that the
+# tab drew a solid red 0.7 mm line (CENTERLINE_OLD_LOOK); a file still on that
+# look takes the new one when it is next drawn into. One styled any other way
+# keeps it.
+CENTERLINE_STYLE = {
+    "line_color": "0,0,0,255", "line_width": "0.66", "line_width_unit": "MM",
+    "capstyle": "round", "joinstyle": "round",
+    "use_custom_dash": "1", "customdash": "0.66;2", "customdash_unit": "MM",
+}
+CENTERLINE_OLD_LOOK = ("#ff2020", 0.7)        # colour, width in mm
 
 # A Slide name that only stands in for the Event ID (VolumeTab._sync_slide_name):
 # blank, the old "slide 1" default, or an Event ID (YYYYMMDD_HHMM).
@@ -309,8 +326,9 @@ class VolumeTab(QWidget):
         self.settings = dock.settings
         self._current = None        # the slide on screen — the same dict as its row
         self._rows = []             # result rows (raw values), one per slide name
-        self._cl_layer_id = None    # the centerline layer (gpkg_files/)
-        self._cl_fid = None         # centerline feature for the current slide
+        # the current slide's centerline: its feature id here, its layer on the
+        # row (cl_layer_id) — each slide's line is in a file of its own
+        self._cl_fid = None
         self._planar_noted = False  # measurement-mode note already logged
         self._watched = []          # layer ids whose edit signals we follow
         self._help_labels = []      # explanatory text the "? Help" toggle shows
@@ -620,10 +638,9 @@ class VolumeTab(QWidget):
         self._rows = []
         self._current = None
         self._cl_fid = None
-        for b in (self.centerline_btn, self.remeasure_btn, self.sample_btn):
-            b.setEnabled(False)
         self._show_current()
         self._refresh_layers()
+        self._update_cl_buttons()
 
     # ---------- layer plumbing ----------
     def _polygon_layers(self):
@@ -708,28 +725,47 @@ class VolumeTab(QWidget):
             ordered = list(project.mapLayers().values())
         return [l for l in ordered if isinstance(l, QgsRasterLayer)]
 
-    def _refresh_relief_combos(self, layers=None):
-        """Repopulate the "Centerline from" and "Elevation (DEM)" pickers,
-        each keeping its current selection so a layer add never reassigns them.
+    def _line_layers(self):
+        """Line layers in layer-tree drawing order — the centerline candidates."""
+        project = QgsProject.instance()
+        try:
+            ordered = project.layerTreeRoot().layerOrder()
+        except Exception:
+            ordered = list(project.mapLayers().values())
+        return [l for l in ordered
+                if isinstance(l, QgsVectorLayer)
+                and l.geometryType() == Qgis.GeometryType.Line]
 
-        The centerline picker offers Auto (data None — follow the measurement)
-        plus every polygon layer; the DEM picker offers "— none —" plus every
-        single-band raster, the same DEM filter the 3D viewer tab uses."""
+    def _refresh_relief_combos(self, layers=None):
+        """Repopulate the "Centerline from", "Centerline layer" and "Elevation
+        (DEM)" pickers, each keeping its current selection so a layer add never
+        reassigns them.
+
+        "Centerline from" offers Auto (data None — follow the measurement) plus
+        every polygon layer; "Centerline layer" offers Auto (the slide's own
+        line) plus every line layer; the DEM picker
+        offers "— none —" plus every single-band raster, the same DEM filter the
+        3D viewer tab uses."""
         if not hasattr(self, "_cl_source_combo"):
             return                        # still constructing
         if layers is None:
             layers = self._polygon_layers()
 
-        combo = self._cl_source_combo
-        keep = combo.currentData() if combo.count() else None
-        combo.blockSignals(True)
-        combo.clear()
-        combo.addItem("Auto — total outline (else source)", None)
-        for layer in layers:
-            combo.addItem(layer.name(), layer.id())
-        idx = combo.findData(keep)
-        combo.setCurrentIndex(idx if idx >= 0 else 0)
-        combo.blockSignals(False)
+        for combo, auto, candidates in (
+                (self._cl_source_combo, "Auto — total outline (else source)",
+                 layers),
+                (self._cl_line_combo, "Auto — this slide's own line",
+                 self._line_layers())):
+            keep = combo.currentData() if combo.count() else None
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem(auto, None)
+            for layer in candidates:
+                combo.addItem(layer.name(), layer.id())
+            idx = combo.findData(keep)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+            combo.blockSignals(False)
+        self._update_cl_buttons()
 
         dem = self._dem_combo
         keep_dem = dem.currentData() if dem.count() else None
@@ -1306,28 +1342,34 @@ class VolumeTab(QWidget):
         """Centerline + elevation-drop tools, open by default — most slides get
         a length and a fall height, though neither feeds the volume.
 
-        Two optional inputs live here. "Centerline from" chooses which outline
+        Three optional inputs live here. "Centerline from" chooses which outline
         the medial-axis spine is taken from; left on Auto it follows _measure's
         choice (the total outline, or the source one when no total is
-        assigned). "Elevation (DEM)" names a single-band elevation raster to
-        read the slide's fall height from — sampled along the centerline, so its
-        highest reading is the source crown and its lowest the toe. A HILLSHADE
-        is 0-255 shading, not elevation, so a byte raster is refused rather than
-        reported as metres (see _is_hillshade)."""
+        assigned). "Centerline layer" chooses the line Re-measure and Sample
+        elevation read: Auto is the slide's own (drawn, or last measured); a
+        line layer already in the project — one drawn by hand, or in an earlier
+        session — is measured instead (see _pick_line). "Elevation (DEM)" names
+        a single-band elevation raster to read the slide's fall height from —
+        sampled along the centerline, so its highest reading is the source
+        crown and its lowest the toe. A HILLSHADE is 0-255 shading, not
+        elevation, so a byte raster is refused rather than reported as metres
+        (see _is_hillshade)."""
         box = QgsCollapsibleGroupBox("Centerline && elevation drop")
         box.setSaveCollapsedState(False)
         v = QVBoxLayout(box)
         v.addWidget(self._help(
-            "Derives the medial-axis spine of the chosen outline (the total "
-            "landslide outline by default) — it follows the slide's bends "
-            "instead of cutting across them — into “<Event ID> centerline”, "
-            f"saved as {GPKG_DIR}/<Event ID>_{CENTERLINE_SUFFIX}.gpkg in the "
-            "project's folder (the Event ID from the Detection box) and "
+            "Draw centerline derives the medial-axis spine of the chosen outline "
+            "(the total landslide outline by default) — it follows the slide's "
+            "bends instead of cutting across them — into “<Slide>_centerline”, "
+            f"saved as {GPKG_DIR}/<Slide>_{CENTERLINE_SUFFIX}.gpkg in the "
+            "project's folder (the Slide named under Outlines) and "
             "left in edit mode so you can trim the ends with the Vertex Tool. "
             "Re-measure afterwards to pick up your edits, and save them to keep "
-            "them in the file. With an elevation "
+            "them in the file. To measure a line you already have instead — "
+            "drawn by hand, or in an earlier session — pick its layer under "
+            "“Centerline layer” and press Re-measure. With an elevation "
             "raster assigned it also reads the crown-to-toe fall height along "
-            "that spine. Reported for reference; the volumes come from area "
+            "that line. Reported for reference; the volumes come from area "
             "alone."))
 
         form = QFormLayout()
@@ -1342,6 +1384,22 @@ class VolumeTab(QWidget):
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._cl_source_combo.setMinimumContentsLength(8)
         form.addRow("Centerline from", self._cl_source_combo)
+
+        self._cl_line_combo = QComboBox()
+        self._cl_line_combo.setToolTip(
+            "The line Re-measure and Sample elevation read. Auto is this slide's "
+            "own line — the one Draw centerline made, or the last one measured. "
+            "Pick a line layer already in the "
+            "project — a centerline drawn by hand, or in an earlier session — "
+            "to measure it instead of drawing a new one.\n\n"
+            "When the layer holds several lines: the one selected on the map, "
+            "else the one whose “slide” field names this slide, else the "
+            "longest.")
+        self._cl_line_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._cl_line_combo.setMinimumContentsLength(8)
+        self._cl_line_combo.currentIndexChanged.connect(self._update_cl_buttons)
+        form.addRow("Centerline layer", self._cl_line_combo)
 
         self._dem_combo = QComboBox()
         self._dem_combo.setToolTip(
@@ -1363,24 +1421,26 @@ class VolumeTab(QWidget):
         self.centerline_btn.setEnabled(False)
         self.centerline_btn.setToolTip(
             "Derive the runout centerline for the measured slide, spined from the "
-            "outline above, and save it to "
-            f"{GPKG_DIR}/<Event ID>_{CENTERLINE_SUFFIX}.gpkg in this project's "
-            "folder, named for the Detection box's Event ID — one "
-            "file holds every slide's centerline. Enabled after a successful "
-            "Measure.")
+            "outline above, and save it as layer “<Slide>_centerline” in "
+            f"{GPKG_DIR}/<Slide>_{CENTERLINE_SUFFIX}.gpkg in this project's "
+            "folder, named for the Slide under Outlines. Drawn as black dashes. "
+            "Enabled after a successful Measure.")
         self.centerline_btn.clicked.connect(self._draw_centerline)
         self.remeasure_btn = QPushButton("Re-measure (after editing)")
         self.remeasure_btn.setEnabled(False)
         self.remeasure_btn.setToolTip(
-            "Recompute the centerline length and elevation drop after you edit the "
-            "drawn line's vertices. Enabled once a centerline has been drawn.")
+            "Recompute the centerline length and elevation drop — after you edit "
+            "the drawn line's vertices, or from the line picked under "
+            "“Centerline layer”. Enabled once the slide is measured and has a "
+            "line to read.")
         self.remeasure_btn.clicked.connect(self._remeasure_centerline)
         self.sample_btn = QPushButton("Sample elevation")
         self.sample_btn.setEnabled(False)
         self.sample_btn.setToolTip(
             "Read the fall height from the assigned DEM along the centerline "
-            "drawn above. Runs automatically when a DEM is set; use this after "
-            "picking a DEM, or after editing the line.")
+            "(the drawn one, or the one picked under “Centerline layer”). Runs "
+            "automatically when a DEM is set; use this after picking a DEM, or "
+            "after editing the line.")
         self.sample_btn.clicked.connect(self._sample_elevation_current)
         for b in (self.centerline_btn, self.remeasure_btn, self.sample_btn):
             row.addWidget(b)
@@ -1834,7 +1894,7 @@ class VolumeTab(QWidget):
                 self._append_log("Could not project the centerline back.")
                 return
 
-        cl_layer = self._centerline_layer(target_crs)
+        cl_layer = self._centerline_layer(target_crs, c["name"])
         if cl_layer is None:
             return
         length = self._measure_length(line, target_crs)
@@ -1858,12 +1918,15 @@ class VolumeTab(QWidget):
             return
         self._cl_fid = fid
         c["cl_fid"] = self._cl_fid          # survives a re-measure (_record)
+        c["cl_layer_id"] = cl_layer.id()
+        # the line just drawn is the slide's line now: Re-measure and Sample
+        # read it, not a layer picked earlier under "Centerline layer"
+        self._cl_line_combo.setCurrentIndex(0)
 
         c["length"] = length
         c["length_method"] = method
         self._show_current()
-        self.remeasure_btn.setEnabled(True)
-        self.sample_btn.setEnabled(True)
+        self._update_cl_buttons()
 
         path = cl_layer.source().split("|", 1)[0]
         self._append_log(
@@ -1929,16 +1992,116 @@ class VolumeTab(QWidget):
             if feat.isValid() and (not has_slide or name is None
                                    or feat["slide"] == name):
                 return feat
-        if not has_slide or name is None:
-            return None
-        found = None
-        for feat in cl_layer.getFeatures():
-            if feat["slide"] == name and (found is None or feat.id() > found.id()):
-                found = feat
+        found = self._newest_for_slide(cl_layer, name)
         if found is not None:
             self._cl_fid = found.id()
             c["cl_fid"] = self._cl_fid
         return found
+
+    @staticmethod
+    def _newest_for_slide(layer, name):
+        """The newest feature whose "slide" field is `name`, or None (no such
+        field, or no such line)."""
+        if name is None or layer.fields().indexOf("slide") < 0:
+            return None
+        found = None
+        for feat in layer.getFeatures():
+            if feat["slide"] == name and (found is None or feat.id() > found.id()):
+                found = feat
+        return found
+
+    @staticmethod
+    def _is_line(feat):
+        return (feat is not None and feat.isValid() and feat.hasGeometry()
+                and not feat.geometry().isEmpty())
+
+    def _chosen_line_layer(self):
+        """The line layer picked under "Centerline layer", or None on Auto."""
+        if not hasattr(self, "_cl_line_combo"):
+            return None
+        layer = QgsProject.instance().mapLayer(
+            self._cl_line_combo.currentData() or "")
+        return layer if isinstance(layer, QgsVectorLayer) else None
+
+    def _has_line(self):
+        """True when the measured slide has a line to read: the one drawn (or
+        last measured) for it, or a layer picked under "Centerline layer"."""
+        return self._current is not None and (
+            self._cl_fid is not None or self._chosen_line_layer() is not None)
+
+    def _update_cl_buttons(self, *_args):
+        """Draw centerline once a slide is measured; Re-measure and Sample
+        elevation once it also has a line to read."""
+        if not hasattr(self, "sample_btn"):
+            return                        # still constructing
+        self.centerline_btn.setEnabled(self._current is not None)
+        has_line = self._has_line()
+        self.remeasure_btn.setEnabled(has_line)
+        self.sample_btn.setEnabled(has_line)
+
+    def _pick_line(self, layer):
+        """(feature, note) — the line to measure in a layer picked under
+        "Centerline layer" — or (None, why not).
+
+        The line selected on the map wins, so any line can be chosen (several
+        selected: the longest of them). Then the slide's own line: the one its
+        row recorded, else the newest whose "slide" field names it — how a file
+        Draw centerline wrote is laid out. Then the layer's only line, else its
+        longest — an outline layer holding several polygons is measured by its
+        largest, and this is the same rule. The note says which, when it was
+        not the obvious one."""
+        c = self._current or {}
+        da = self._distance_area(layer.crs())
+        sel = [f for f in layer.selectedFeatures() if self._is_line(f)]
+        if len(sel) == 1:
+            return sel[0], "the line selected on the map"
+        if len(sel) > 1:
+            return (max(sel, key=lambda f: da.measureLength(f.geometry())),
+                    f"the longest of the {len(sel)} lines selected on the map")
+        if c.get("cl_layer_id") == layer.id() and self._cl_fid is not None:
+            feat = self._centerline_feature(layer)
+            if self._is_line(feat):
+                return feat, ""
+        feat = self._newest_for_slide(layer, c.get("name"))
+        if self._is_line(feat):
+            return feat, ""
+        lines = [f for f in layer.getFeatures() if self._is_line(f)]
+        if not lines:
+            return None, f"“{layer.name()}” holds no line to measure."
+        if len(lines) == 1:
+            return lines[0], ""
+        return (max(lines, key=lambda f: da.measureLength(f.geometry())),
+                f"the longest of its {len(lines)} lines — select one on the map "
+                "to measure another")
+
+    def _line_to_read(self):
+        """(layer, feature, is_recorded, note) — the line Re-measure and Sample
+        elevation read — or (None, None, False, why not).
+
+        On Auto, the line recorded on the slide's row (drawn, or measured from
+        a picked layer earlier). With a layer picked under "Centerline layer",
+        its line by _pick_line's rules; is_recorded says whether that is the
+        line the row's length was already taken from."""
+        c = self._current
+        chosen = self._chosen_line_layer()
+        if chosen is not None:
+            feat, note = self._pick_line(chosen)
+            if feat is None:
+                return None, None, False, note
+            recorded = (c.get("cl_layer_id") == chosen.id()
+                        and feat.id() == self._cl_fid)
+            return chosen, feat, recorded, note
+        layer = self._existing_centerline_layer()
+        if layer is None or self._cl_fid is None:
+            return None, None, False, (
+                "No centerline yet — draw one, or pick a line you already have "
+                "under “Centerline layer”.")
+        feat = self._centerline_feature(layer)
+        if not self._is_line(feat):
+            return None, None, False, (
+                "The centerline feature is gone (deleted, or edits rolled "
+                "back). Draw it again.")
+        return layer, feat, True, ""
 
     def _centerline_source(self, c):
         """(layer, geometry) of the outline to spine, or (None, None) with a log.
@@ -1974,28 +2137,45 @@ class VolumeTab(QWidget):
         return layer, geom
 
     def _remeasure_centerline(self):
+        """Measure the slide's line again: the drawn one after a trim, or the
+        line picked under "Centerline layer" — which becomes the slide's line,
+        its length on the row and, where the layer has the field, on the
+        feature (_stamp_centerline)."""
         c = self._current
-        cl_layer = self._existing_centerline_layer()
-        if c is None or cl_layer is None or self._cl_fid is None:
-            self._append_log("Nothing to re-measure — draw a centerline first.")
+        if c is None:
+            self._append_log("Measure a slide first.")
             return
-        feat = self._centerline_feature(cl_layer)
-        geom = feat.geometry() if feat is not None else None
-        if geom is None or geom.isEmpty():
-            self._append_log(
-                "The centerline feature is gone (deleted, or edits rolled "
-                "back). Draw it again.")
+        layer, feat, recorded, note = self._line_to_read()
+        if layer is None:
+            self._append_log(note)
             return
-        length = self._measure_length(geom, cl_layer.crs())
+        length = self._measure_length(feat.geometry(), layer.crs())
+        if length is None:
+            self._append_log(f"Could not measure the line in “{layer.name()}”.")
+            return
+        method = c.get("length_method") or "medial axis"
+        if not recorded:
+            method = f"from “{layer.name()}”"
+            # a different line: the drop read along the old one no longer fits
+            for k in ("z_top", "z_bottom", "drop", "hl_ratio", "reach_angle",
+                      "dem_name"):
+                c[k] = None
+        elif not method.startswith("from ") and not method.endswith(", edited"):
+            method += ", edited"
+        c["cl_layer_id"] = layer.id()
+        self._cl_fid = c["cl_fid"] = feat.id()
         c["length"] = length
-        c["length_method"] = (c["length_method"] or "medial axis") + ", edited"
-        self._stamp_centerline(cl_layer, {"length_m": length})
+        c["length_method"] = method
+        self._stamp_centerline(layer, {"length_m": length})
         self._show_current()
-        self._append_log(f"Centerline re-measured: {_fmt(length)} m.")
+        self._update_cl_buttons()
+        src = "" if recorded else f" from “{layer.name()}”"
+        self._append_log(f"Centerline re-measured{src}: {_fmt(length)} m"
+                         + (f" ({note})." if note else "."))
         # the edit moved the ends and changed L, so the drop and travel angle
         # go stale — re-read them when a DEM is assigned
         if self._dem_layer() is not None:
-            self._sample_elevation_current(auto=True)
+            self._sample_elevation_current(auto=True, measured=True)
 
     # ---------- elevation drop ----------
     def _dem_layer(self):
@@ -2009,8 +2189,7 @@ class VolumeTab(QWidget):
         """Sample as soon as a DEM is picked, if a centerline already exists —
         so choosing the raster after drawing shows the drop without another
         click. A genuine user change only; the repopulate blocks signals."""
-        if (self._current is not None and self._cl_fid is not None
-                and self._dem_layer() is not None):
+        if self._has_line() and self._dem_layer() is not None:
             self._sample_elevation_current(auto=True)
 
     def _is_hillshade(self, dem):
@@ -2027,13 +2206,16 @@ class VolumeTab(QWidget):
             pass
         return "hillshade" in _name_tokens(dem.name())
 
-    def _sample_elevation_current(self, auto=False):
+    def _sample_elevation_current(self, auto=False, measured=False):
         """Read the slide's fall height from the assigned DEM along the current
         centerline: crown (highest), toe (lowest), drop H and travel angle.
 
         Auto=True is the call made straight after drawing/editing/picking, so it
         stays quiet when there is simply nothing to do; a button press (auto=
-        False) explains what is missing instead."""
+        False) explains what is missing instead. A line picked under
+        "Centerline layer" that the row's length was not taken from is measured
+        first (Re-measure, which samples it after — measured=True), so H/L
+        divides a drop by the length of the same line."""
         c = self._current
         if c is None:
             if not auto:
@@ -2046,18 +2228,17 @@ class VolumeTab(QWidget):
                     "Assign a single-band elevation raster to “Elevation "
                     "(DEM)” first.")
             return
-        cl_layer = self._existing_centerline_layer()
-        if cl_layer is None or self._cl_fid is None:
-            if not auto:
-                self._append_log(
-                    "Draw a centerline first — the fall height is read along "
-                    "it.")
+        cl_layer, feat, recorded, note = self._line_to_read()
+        if cl_layer is None:
+            # quiet on an automatic call with simply no line yet; a line that
+            # was there and has gone is always said
+            if not auto or self._has_line():
+                self._append_log(note)
             return
-        feat = self._centerline_feature(cl_layer)
-        geom = feat.geometry() if feat is not None else None
-        if geom is None or geom.isEmpty():
-            self._append_log("The centerline feature is gone — draw it again.")
+        if not recorded and not measured:
+            self._remeasure_centerline()
             return
+        geom = feat.geometry()
         if self._is_hillshade(dem):
             self._append_log(
                 f"“{dem.name()}” looks like a hillshade (a byte, 0-255 shading "
@@ -2224,48 +2405,97 @@ class VolumeTab(QWidget):
             return crs
         return QgsCoordinateReferenceSystem("EPSG:4326")
 
-    def _centerline_names(self):
-        """(file stem, layer name) for this event's centerlines:
-        ('20260808_1300_centerline', '20260808_1300 centerline'), from the
-        Detection box's Event ID; the old fixed names on a dock without one."""
-        eid = self._event_id()
-        safe = re.sub(r"[^A-Za-z0-9_-]+", "_", eid).strip("_")
-        if not safe:
-            return CENTERLINE_FILE, CENTERLINE_LAYER
-        return f"{safe}_{CENTERLINE_SUFFIX}", f"{eid} {CENTERLINE_SUFFIX}"
+    def _centerline_names(self, slide):
+        """(file stem, layer name) for a slide's centerline: the Slide plus
+        “_centerline” — ('20260808_1300_centerline', '20260808_1300_centerline')
+        — the file stem made filesystem-safe as the outlines' are ('Slide one'
+        → 'Slide_one_centerline'), the layer name the Slide as typed."""
+        slide = (slide or "").strip() or self._slide_name()
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "_", slide).strip("_") or "slide"
+        return f"{safe}_{CENTERLINE_SUFFIX}", f"{slide}_{CENTERLINE_SUFFIX}"
 
-    def _is_event_centerline(self, layer):
-        """True when `layer` reads this event's centerline file:
-        <Event ID>_centerline.gpkg, or the _2, _3 … it stepped to past a foreign
+    def _is_slide_centerline(self, layer, slide):
+        """True when `layer` reads the slide's centerline file:
+        <Slide>_centerline.gpkg, or the _2, _3 … it stepped to past a foreign
         file of that name. A memory layer — the scratch layer older versions
         made, which an old project reopens empty — never counts."""
         if (not isinstance(layer, QgsVectorLayer) or layer.providerType() == "memory"
                 or not self._is_centerline_file(layer)):
             return False
-        stem = self._centerline_names()[0]
+        stem = self._centerline_names(slide)[0]
         base = os.path.basename(layer.source().split("|", 1)[0])
         return re.fullmatch(re.escape(stem) + r"(_\d+)?\.gpkg", base,
                             re.IGNORECASE) is not None
 
-    def _event_centerline_layer(self):
-        """This event's centerline layer if the project holds it, else None:
-        the one last drawn into when it is still this event's, then any layer
-        reading the event's file."""
+    def _slide_centerline_layer(self, slide):
+        """The slide's centerline layer if the project holds it, else None:
+        the one its row recorded when that is the slide's file, then any layer
+        reading the file."""
         project = QgsProject.instance()
-        last = project.mapLayer(self._cl_layer_id) if self._cl_layer_id else None
+        c = self._current
+        last = project.mapLayer(c.get("cl_layer_id") or "") if c else None
         for lyr in [last, *project.mapLayers().values()]:
-            if lyr is not None and self._is_event_centerline(lyr):
-                self._cl_layer_id = lyr.id()
+            if lyr is not None and self._is_slide_centerline(lyr, slide):
                 return lyr
         return None
 
     def _existing_centerline_layer(self):
-        """The layer holding the current slide's centerline — the one last drawn
-        into this session, even if the Event ID has changed since — else this
-        event's centerline layer, or None."""
-        layer = (QgsProject.instance().mapLayer(self._cl_layer_id)
-                 if self._cl_layer_id else None)
-        return layer if layer is not None else self._event_centerline_layer()
+        """The layer holding the current slide's centerline — the one recorded
+        on its row (drawn into, or measured from under “Centerline layer”) —
+        else the slide's centerline file if the project holds it, or None."""
+        c = self._current
+        if c is None:
+            return None
+        layer = QgsProject.instance().mapLayer(c.get("cl_layer_id") or "")
+        if isinstance(layer, QgsVectorLayer):
+            return layer
+        return self._slide_centerline_layer(c.get("name"))
+
+    @staticmethod
+    def _style_centerline(layer):
+        """The drawn-centerline look (CENTERLINE_STYLE) — a new renderer, so the
+        layer panel's swatch follows (setRenderer emits rendererChanged)."""
+        symbol = QgsLineSymbol.createSimple(dict(CENTERLINE_STYLE))
+        if symbol is None:
+            return
+        layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+        layer.triggerRepaint()
+
+    @staticmethod
+    def _has_old_look(layer):
+        """True while a centerline file still has the solid red line this tab
+        drew before 2026-12-08 — nobody restyled it."""
+        renderer = layer.renderer()
+        if not isinstance(renderer, QgsSingleSymbolRenderer):
+            return False
+        sym = renderer.symbol()
+        if sym is None or sym.symbolLayerCount() != 1:
+            return False
+        sl = sym.symbolLayer(0)
+        colour, width = CENTERLINE_OLD_LOOK
+        return (sl.layerType() == "SimpleLine"
+                and sl.color().name() == colour
+                and abs(sl.width() - width) < 1e-6
+                and sl.penStyle() == Qt.PenStyle.SolidLine
+                and not sl.useCustomDashPattern())
+
+    def _bring_up_to_date(self, layer, slide, path):
+        """A centerline file from 2026-12-02 to 12-08 reused for its slide: the
+        layer takes the <Slide>_centerline name (it was “<Event ID>
+        centerline”) and the dashed look if it still has the old red one. A
+        name or style given by hand is kept."""
+        new_name = self._centerline_names(slide)[1]
+        old_name = f"{(slide or '').strip()} {CENTERLINE_SUFFIX}"
+        changed = []
+        if layer.name() == old_name:
+            layer.setName(new_name)
+            changed.append(f"renamed “{new_name}”")
+        if self._has_old_look(layer):
+            self._style_centerline(layer)
+            self._store_style(layer, path)
+            changed.append("restyled as black dashes")
+        if changed:
+            self._append_log(f"The centerline layer was {' and '.join(changed)}.")
 
     @staticmethod
     def _is_centerline_file(layer):
@@ -2276,19 +2506,22 @@ class VolumeTab(QWidget):
                 and layer.fields().indexOf("slide") >= 0
                 and layer.fields().indexOf("length_m") >= 0)
 
-    def _centerline_layer(self, crs):
-        """The layer a new centerline is drawn into —
-        gpkg_files/<Event ID>_centerline.gpkg — created on first use.
+    def _centerline_layer(self, crs, slide):
+        """The layer the slide's new centerline is drawn into —
+        gpkg_files/<Slide>_centerline.gpkg, layer “<Slide>_centerline” —
+        created on first use, in the dashed black look (CENTERLINE_STYLE).
 
         When the file is already there but not in the project (removed from
         the Layers panel, or written by another project in this folder) it is
-        loaded and added to, not written over: it holds earlier slides' lines.
+        loaded and added to, not written over: it holds the earlier attempts.
         A file of that name that isn't one of ours is left alone and the name
         steps up instead. Any other centerline layer the project holds — an
-        older project's landslide_centerlines file, or another Event ID's — is
+        older project's landslide_centerlines file, or another slide's — is
         left as it was; the log says so."""
-        layer = self._event_centerline_layer()
+        layer = self._slide_centerline_layer(slide)
         if layer is not None:
+            self._bring_up_to_date(layer, slide,
+                                   layer.source().split("|", 1)[0])
             return layer
         out_dir = self._outline_dir()
         if not out_dir:
@@ -2299,7 +2532,7 @@ class VolumeTab(QWidget):
                 level=Qgis.MessageLevel.Warning)
             return None
 
-        stem, base_name = self._centerline_names()
+        stem, base_name = self._centerline_names(slide)
         path = os.path.join(out_dir, f"{stem}.gpkg")
         name = base_name
         n = 1
@@ -2311,12 +2544,13 @@ class VolumeTab(QWidget):
                 break
             n += 1
             path = os.path.join(out_dir, f"{stem}_{n}.gpkg")
-            name = f"{base_name} {n}"
+            name = f"{base_name}_{n}"
 
         if layer is not None:
             self._append_log(
                 f"Adding to the existing centerline file {path} "
                 f"({layer.featureCount()} line(s) already in it).")
+            self._bring_up_to_date(layer, slide, path)
         else:
             scratch = QgsVectorLayer(
                 f"LineString?crs={crs.authid()}", name, "memory")
@@ -2341,10 +2575,7 @@ class VolumeTab(QWidget):
                     f"Wrote {path} but QGIS could not load it back.",
                     level=Qgis.MessageLevel.Warning)
                 return None
-            symbol = QgsLineSymbol.createSimple(
-                {"color": "255,32,32", "width": "0.7"})
-            if symbol is not None:
-                layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+            self._style_centerline(layer)
             self._store_style(layer, path)
             self._append_log(f"Created the centerline file {path}.")
         for old in QgsProject.instance().mapLayers().values():
@@ -2358,10 +2589,11 @@ class VolumeTab(QWidget):
                 self._append_log(
                     f"The other centerline layer “{old.name()}” "
                     f"({os.path.basename(old.source().split('|', 1)[0])}) is left "
-                    f"as it was; new centerlines go to {os.path.basename(path)}, "
-                    "named for the Event ID.")
+                    f"as it was; “{slide}”'s centerlines go to "
+                    f"{os.path.basename(path)}, named for the slide. To measure "
+                    "a line already in it instead, pick it under “Centerline "
+                    "layer”.")
         lg.add_to_group(layer, "Volume")
-        self._cl_layer_id = layer.id()
         return layer
 
     # ---------- results table ----------
@@ -2383,15 +2615,14 @@ class VolumeTab(QWidget):
             old = self._rows[idx]
             if old.get("cl_fid") is not None:
                 for k in ("length", "length_method", "z_top", "z_bottom", "drop",
-                          "reach_angle", "hl_ratio", "dem_name", "cl_fid"):
+                          "reach_angle", "hl_ratio", "dem_name", "cl_fid",
+                          "cl_layer_id"):
                     row[k] = old.get(k)
                 kept = True
             self._rows[idx] = row
         self._current = row
         self._cl_fid = row.get("cl_fid")
-        self.centerline_btn.setEnabled(True)
-        self.remeasure_btn.setEnabled(self._cl_fid is not None)
-        self.sample_btn.setEnabled(self._cl_fid is not None)
+        self._update_cl_buttons()
         self._show_current()
         return kept
 
@@ -2437,10 +2668,8 @@ class VolumeTab(QWidget):
                     # rather than keep editing a row the table no longer holds
                     self._current = None
                     self._cl_fid = None
-                    for b in (self.centerline_btn, self.remeasure_btn,
-                              self.sample_btn):
-                        b.setEnabled(False)
                 del self._rows[r]
+        self._update_cl_buttons()
         self._show_current()
 
     def _copy_table(self):

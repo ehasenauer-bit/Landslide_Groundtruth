@@ -90,7 +90,7 @@ QgsSettings().setValue(VT.HELP_SETTING, False)
 
 from landslide_groundtruth.dock import LandslideDock
 dock = LandslideDock(FakeIface())
-# Draw centerline writes gpkg_files/<Event ID>_centerline.gpkg into the results
+# Draw centerline writes gpkg_files/<Slide>_centerline.gpkg into the results
 # folder — a throwaway one here, never a real project or the Documents folder.
 import tempfile
 RESULTS = tempfile.mkdtemp(prefix="volume flow ")
@@ -301,11 +301,11 @@ vol._draw_centerline()
 check(f"length {c.get('length')} m, in the table too",
       c.get("length") and c.get("cl_fid") is not None
       and vol.table.item(0, VT.TABLE_COLS.index("Length (m)")).text() != "—")
-_cl_file = f"{dock.det_id_edit.text()}_centerline.gpkg"
-check(f"and saved as gpkg_files/{_cl_file} in the results folder — the Event ID's name",
-      os.path.isfile(os.path.join(RESULTS, "gpkg_files", _cl_file))
+check("saved as gpkg_files/Test_slide_centerline.gpkg in the results folder, "
+      "layer “Test slide_centerline” — the Slide's name",
+      os.path.isfile(os.path.join(RESULTS, "gpkg_files", "Test_slide_centerline.gpkg"))
       and not os.path.exists(os.path.join(RESULTS, "gpkg_files", "landslide_centerlines.gpkg"))
-      and vol._existing_centerline_layer().name() == f"{dock.det_id_edit.text()} centerline")
+      and vol._existing_centerline_layer().name() == "Test slide_centerline")
 
 print("\n=== re-measuring the same slide replaces its row and keeps the centerline ===")
 vol.material_combo.setCurrentIndex(vol.material_combo.findText("Soil"))
