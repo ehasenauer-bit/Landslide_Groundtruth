@@ -28,6 +28,11 @@ first. Everything below is the fallback for what was made before then -- the
 audit that day found every gap was a layer this reading could not see (a
 streamed preview, a renamed file, a run record a re-run overwrote).
 
+Before or after is each scene's acquisition time against the event time the CSV
+is named for (since 2026-12-07), not the side its tab gave it when it searched:
+a search made before the Detection box's time changed dated it against the old
+one. A saved search made for another event time is reported (collect's notes).
+
 One CSV, rows grouped by mission (Sentinel-2, Landsat, PlanetScope, Maxar /
 WorldView, SAR Sentinel-1, SAR NISAR); the dataset column says which. (It was
 one CSV per mission in a ZIP until the columns became the same for all of them,
@@ -722,6 +727,132 @@ def _side_for(acquired, event_id):
     return "pre" if t < ev else "post"
 
 
+# ---------------------------------------------------------------- the event time
+# Each tab dates a scene before/after when it searches or streams it, against the
+# event time it had THEN. Valdez (2026-12-07): every search ran for 10:13 UTC, the
+# Detection box later said 23:13:43 -- 13 h on, and the CSV, named for the new
+# time, still carried the sides the old one gave. So the CSV dates each row
+# itself, and says when a search was made for another event time.
+
+STALE_S = 60.0       # a search's event time this far off is another event time
+
+
+def _as_utc(when):
+    """An aware UTC datetime from a datetime (a naive one is UTC, as the Detection
+    keeps its origin) or an ISO string; None when there is nothing to read."""
+    if isinstance(when, datetime):
+        return (when.replace(tzinfo=timezone.utc) if when.tzinfo is None
+                else when.astimezone(timezone.utc))
+    return _parse_time(when) if when else None
+
+
+def _origin(origin, event_id):
+    """(lo, hi): the event time the CSV dates rows against. Acquired before lo is
+    before, at or after hi is after, in between cannot be told. The Detection's
+    origin (to the second) gives lo == hi; without it the Event ID (YYYYMMDD_HHMM)
+    only names the minute, and a scene inside it keeps its tab's side. (None,
+    None) when neither is known."""
+    t = _as_utc(origin)
+    if t is not None:
+        return t, t
+    ev = _event_time(event_label(event_id))
+    return (ev, ev + timedelta(minutes=1)) if ev is not None else (None, None)
+
+
+def _side_at(acquired, lo, hi):
+    """'before' / 'after' for an acquired_utc cell against the event time (see
+    _origin), or "" when it cannot be told: no time, a date alone on the event's
+    own day, a time inside the Event ID's minute. Post starts at the event (the
+    tabs' windows meet there: pre ends one second before)."""
+    if lo is None or acquired in (None, "", NA):
+        return ""
+    s = str(acquired)
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):        # a date alone
+        day = f"{lo:%Y-%m-%d}"
+        return "before" if s < day else ("after" if s > day else "")
+    t = _parse_time(s)
+    if t is None:
+        return ""
+    return "before" if t < lo else ("after" if t >= hi else "")
+
+
+def _when(t, exact):
+    return f"{t:%Y-%m-%d %H:%M:%S} UTC" if exact else f"{t:%Y-%m-%d %H:%M} UTC"
+
+
+def _span(seconds):
+    """'13 h', '40 min', '3 days' -- how far apart two event times are."""
+    s = abs(seconds)
+    if s < 90 * 60:
+        return f"{round(s / 60)} min"
+    if s < 48 * 3600:
+        h = round(s / 3600, 1)
+        return f"{h:g} h"
+    return f"{round(s / 86400)} days"
+
+
+def _search_times(results_dir):
+    """[(section keys, source, event time)]: the event time each search saved in
+    the project's own folder was made for. Only the project's own -- the shared
+    folder's are whichever event searched there last."""
+    if not results_dir:
+        return []
+    out = []
+    optical = ("sentinel2", "landsat")
+
+    def add(keys, title, path, field):
+        t = _as_utc((_load_json(path) or {}).get(field))
+        if t is not None:
+            out.append((keys, title, t))
+    add(optical, "Sentinel-2 / Landsat", os.path.join(results_dir, "search.json"),
+        "datetime_utc")
+    for p in sorted(glob.glob(os.path.join(results_dir, "qgis_packages", "*_metadata.json"))):
+        add(optical, "Sentinel-2 / Landsat", p, "datetime_utc")         # each Run
+    add(("planetscope",), "PlanetScope", os.path.join(results_dir, "planet", "search.json"),
+        "datetime_utc")
+    add(("sar_sentinel1", "sar_nisar"), "SAR",
+        os.path.join(results_dir, "sar", "search.json"), "datetime_utc")
+    for p in sorted(glob.glob(os.path.join(results_dir, "gegd", "*", "search.json"))):
+        if (_load_json(p) or {}).get("format") == "landslide-gegd-search":
+            add(("maxar",), "Maxar", p, "origin_utc")
+    return out
+
+
+def _stale_notes(results_dir, sections, lo, exact):
+    """One sentence per other event time a listed source's search was made for."""
+    if lo is None:
+        return []
+    by_time = {}
+    for keys, title, t in _search_times(results_dir):
+        if abs((t - lo).total_seconds()) > STALE_S and any(sections.get(k) for k in keys):
+            by_time.setdefault(t.replace(second=0, microsecond=0), []).append(title)
+    notes = []
+    for t, titles in sorted(by_time.items()):
+        titles = list(dict.fromkeys(titles))
+        names = (titles[0] if len(titles) == 1 else
+                 ", ".join(titles[:-1]) + " and " + titles[-1])
+        diff = (t - lo).total_seconds()
+        notes.append(
+            f"The {names} search{'es were' if len(titles) > 1 else ' was'} made for an "
+            f"event at {_when(t, False)}, {_span(diff)} {'before' if diff < 0 else 'after'} "
+            f"the CSV's event time ({_when(lo, exact)}). The CSV dates before/after "
+            "against its own event time; if that is the right one, search "
+            f"{'those tabs' if len(titles) > 1 else 'that tab'} again so the date "
+            "windows match it.")
+    return notes
+
+
+def _moved_note(moved, lo, exact):
+    if not moved:
+        return ""
+    parts = [f"{_TITLES.get(sec, sec)} {sid} (acquired {when}) is {new}, not {old}"
+             for sec, sid, old, new, when in moved]
+    n = len(moved)
+    return (f"{n} scene{'s' if n > 1 else ''} the tabs had on the other side of the event "
+            f"{'were' if n > 1 else 'was'} moved, dated against {_when(lo, exact)}: "
+            + "; ".join(parts) + ".")
+
+
 # 26AUG10213657-M2AS_R1C1-200014600605_01_P001.TIF: one tile of a Maxar order
 # delivery. Its catalog ID is in the strip's .IMD beside it (the tile part dropped).
 _MAXAR_TILE_RE = re.compile(
@@ -835,7 +966,7 @@ def _own_files(results_dir):
 # ---------------------------------------------------------------- together
 
 def collect(results_dir, event_id="", viewer=None, maxar=(), layers=None, extents=None,
-            records=None):
+            records=None, origin=None, notes=None):
     """{section key: [rows]} in SECTIONS order; tables with no rows are left out.
 
     Each row is COLUMNS plus "_search", the line saying how its source was
@@ -861,6 +992,13 @@ def collect(results_dir, event_id="", viewer=None, maxar=(), layers=None, extent
     results_dir "" (an unsaved project): no folder is the project's own, so only
     the named files count -- the shared folder an unsaved project writes to
     holds every event's.
+    origin: the event's origin time (the Detection's, a datetime or ISO string;
+    naive = UTC). Before/after is each scene's acquisition against it, whatever
+    side its tab gave it when it searched for an older event time; without it,
+    the minute event_id names. A scene whose time cannot settle it (none, a date
+    alone on the event day) keeps its tab's side.
+    notes: a list to append a sentence to for scenes moved to the other side,
+    and for each other event time a listed source's saved search was made for.
     Rows sort before -> after, then by acquisition time."""
     named = [p for label in ("Before", "After") for p in (viewer or {}).get(label) or [] if p]
     named += [p for p in layers or () if p]
@@ -907,6 +1045,29 @@ def collect(results_dir, event_id="", viewer=None, maxar=(), layers=None, extent
             rows += _file_rows(p, event_id or "")
         except Exception:               # an unreadable file never costs the rest
             continue
+    # Before/after from the acquisition, not the side each tab gave it: that was
+    # dated against the event time the tab had when it searched (see _origin).
+    # Every copy of a scene takes the side its best-known time gives, so a copy
+    # with no time cannot stay behind on the old side as a second row.
+    lo, hi = _origin(origin, event_id)
+    exact = _as_utc(origin) is not None
+    moved = []
+    if lo is not None:
+        best = {}
+        for r in rows:
+            k = (r["_section"], r["scene_id"])
+            if r["acquired_utc"] != NA and len(r["acquired_utc"]) > len(best.get(k, "")):
+                best[k] = r["acquired_utc"]
+        told = set()
+        for r in rows:
+            k = (r["_section"], r["scene_id"])
+            side = _side_at(best.get(k), lo, hi)
+            if not side or side == r["side"]:
+                continue
+            if r["side"] != NA and k not in told and r["scene_id"] not in (NA, None, ""):
+                told.add(k)
+                moved.append((k[0], k[1], r["side"], side, best[k]))
+            r["side"] = side
     out = {key: [] for key, _t in SECTIONS}
     seen = {}
     stamp = event_label(event_id)
@@ -938,7 +1099,11 @@ def collect(results_dir, event_id="", viewer=None, maxar=(), layers=None, extent
     order = {"before": 0, "after": 1}
     for sec in out:
         out[sec].sort(key=lambda r: (order.get(r["side"], 2), r["acquired_utc"], r["scene_id"]))
-    return {k: v for k, v in out.items() if v}
+    out = {k: v for k, v in out.items() if v}
+    if notes is not None:
+        note = _moved_note(moved, lo, exact)
+        notes.extend(([note] if note else []) + _stale_notes(results_dir, out, lo, exact))
+    return out
 
 
 def count(sections):

@@ -2227,6 +2227,7 @@ class Viewer3DTab(QWidget):
         self._log("Exporting instant-flip 3D web viewer (rendering imagery, "
                   "reading DEM)…")
         self._csv_note = ""
+        self._csv_time_note = ""
         try:
             html = self._build_web_viewer(web3d_export, scene_crs, extent,
                                           before, after)
@@ -2269,6 +2270,8 @@ class Viewer3DTab(QWidget):
             "3D viewer", "Opened the instant-flip 3D viewer in your browser — "
             "orbit freely; Space or the buttons flip before/after with no loading.")
         # Pushed last, so it shows over the message above.
+        if self._csv_time_note:
+            self._warn(self._csv_time_note)
         if self._csv_note:
             self._warn(self._csv_note)
 
@@ -2474,10 +2477,15 @@ class Viewer3DTab(QWidget):
         anyone heard (Valdez, 2026-12-01)."""
         from . import scene_manifest as sm
         self._csv_note = ""
+        self._csv_time_note = ""
         greyed = "The viewer was exported, but its Export metadata CSV button is greyed out: "
         try:
             det = getattr(self.dock, "detection", None)
             event_id = (getattr(det, "event_id", "") or "") if det is not None else ""
+            # Before/after is dated against the Detection's origin, to the second;
+            # with none loaded, against the minute the CSV's Event ID names.
+            origin = getattr(det, "origin_utc", None) if event_id else None
+            time_notes = []
 
             def paths(layers):
                 return [l.source().split("|")[0] for l in layers]
@@ -2497,8 +2505,16 @@ class Viewer3DTab(QWidget):
                                   maxar=self._maxar_streams(before, after),
                                   layers=used,
                                   extents={p: self._raster_lonlat_box(p) for p in sar},
-                                  records=self._layer_records())
+                                  records=self._layer_records(),
+                                  origin=origin, notes=time_notes)
             cfg = sm.payload(sections, self._csv_event_id(event_id))
+            # A search made for another event time, or a scene moved to the
+            # other side: the export says so (Valdez, 2026-12-07: every search
+            # ran for 10:13 UTC, the Detection box said 23:13:43).
+            for note in time_notes:
+                self._log("Metadata CSV: " + note)
+            if time_notes:
+                self._csv_time_note = "Metadata CSV: " + " ".join(time_notes)
         except Exception as e:
             import traceback
             self._log(f"Metadata CSV skipped ({type(e).__name__}: {e}).\n"
