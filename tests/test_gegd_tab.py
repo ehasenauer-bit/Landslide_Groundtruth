@@ -868,10 +868,18 @@ txt = tab._summary_label.text()
 check(f"Peters Dome 2023: the archive-floor message, one request ({n_requests() - n0})",
       "archive starts around 2024-07-20" in txt and n_requests() - n0 == 1)
 check("… and an empty table", tab._table.rowCount() == 0)
+tab.lat_edit.setText("60.2"); tab.lon_edit.setText("-151.0")
+tab.dt_edit.setDateTime(QDateTime(QDate(2026, 11, 16), QTime(1, 6)))
+note = tab._archive_note.text()
+check("a mid-November event: the note names the low-sun gap, its end and the SAR tab "
+      "before any search", not tab._archive_note.isHidden() and "low-sun gap" in note
+      and "to 2027-02-" in note and "SAR tab" in note and "Dec–Jan" not in note)
 MODE["name"] = "knik"
 tab.lat_edit.setText("61.15"); tab.lon_edit.setText("-148.25")
 tab.dt_edit.setDateTime(QDateTime(QDate(2026, 8, 9), QTime(9, 30)))
 tab.pre_days_spin.setValue(60)
+check("an August event whose 90-d window ended long ago: no low-sun note",
+      tab._archive_note.isHidden())
 n0 = n_requests()
 tab._search_clicked()
 wait_until(lambda: not tab._busy_on)

@@ -16,7 +16,9 @@ What else it pins:
     after-strip over the lower off-nadir 08-31 (early snow can bury a deposit);
   * visual (coarse DEM / steep view) and context (SAR, third-party, mosaics) are
     never ★; RDOG_BASE is a multi-date mosaic; Vivid is never a candidate;
-  * every empty or one-sided result says why, and its advice works when followed.
+  * every empty or one-sided result says why, and its advice works when followed;
+  * the low-sun gap (no Maxar optical strip, ~late Oct to mid Feb at 60–63°N): an
+    empty after-side says so and names the date to search again, never "yet".
 """
 import json
 import math
@@ -443,18 +445,20 @@ r = R.rank([mk(winter - timedelta(days=40), 15.0, sun_el=16.0)], winter, LAT, LO
            t0=winter - timedelta(days=365), t1=winter + timedelta(days=90),
            now_utc=datetime(2027, 6, 1, tzinfo=UTC))
 msg = " ".join(r.messages)
-check("December event, no after-strip: the Dec–Jan gap, February, SAR",
-      "Dec–Jan" in msg and "February" in msg and "SAR" in msg)
+check("December event, no after-strip: the low-sun gap, when it ends (February), SAR",
+      "low-sun gap" in msg and "to 2027-02-" in msg and "SAR" in msg
+      and "Search again" not in msg)     # the window already passed the gap's end
 summer = datetime(2026, 7, 10, tzinfo=UTC)
 r = R.rank([mk(summer - timedelta(days=20), 15.0)], summer, LAT, LON, 5.0,
            t0=summer - timedelta(days=365), t1=summer + timedelta(days=90))
-check("…but never for a July event", not any("Dec–Jan" in m for m in r.messages))
+check("…but never for a July event", not any("low sun" in m or "low-sun" in m
+                                             for m in r.messages))
 south = (((-118.5, 34.7), (-118.5, 35.3), (-117.5, 35.3), (-117.5, 34.7), (-118.5, 34.7)),)
 r = R.rank([mk(winter - timedelta(days=40), 15.0, rings=south)], winter, 35.0, -118.0, 5.0,
            t0=winter - timedelta(days=365), t1=winter + timedelta(days=90),
            now_utc=datetime(2027, 6, 1, tzinfo=UTC))
 check("…nor at a latitude that has winter collections (the strip IS listed there)",
-      len(r.pre) == 1 and not r.post and not any("Dec–Jan" in m for m in r.messages)
+      len(r.pre) == 1 and not r.post and not any("low-sun" in m for m in r.messages)
       and any("No after-event VHR" in m for m in r.messages))
 r = R.rank([mk(winter - timedelta(days=40), 15.0, rings=south)], winter, 35.0, -118.0, 5.0,
            t0=winter - timedelta(days=365), t1=datetime(2026, 10, 13, tzinfo=UTC),
@@ -510,8 +514,8 @@ r = R.rank([mk(winter - timedelta(days=40), 15.0, sun_el=16.0)], winter, LAT, LO
            t0=winter - timedelta(days=365), t1=winter + timedelta(days=60),
            nearest_post=wlater, now_utc=datetime(2027, 6, 1, tzinfo=UTC))
 msg = " ".join(r.messages)
-check("December event, after-strip beyond the window: Dec–Jan gap and the nearest later strip",
-      "Dec–Jan" in msg and f"nearest later strip {wlater.acq_utc:%Y-%m-%d}" in msg)
+check("December event, after-strip beyond the window: low-sun gap and the nearest later strip",
+      "low-sun gap" in msg and f"The nearest later strip {wlater.acq_utc:%Y-%m-%d}" in msg)
 need = int(msg.split("after-window to ")[1].split(" days")[0])
 check(f"verify advice: {need} days includes it, {need - 1} would not",
       wlater.acq_utc < winter + timedelta(days=need)
@@ -581,6 +585,83 @@ clear = mk(O2 + timedelta(days=5), 20.0, cloud=0.0)
 r = R.rank([base_pre, cloudy, clear], O2, LAT, LON, 5.0)
 check("… but ranks below an otherwise identical clear one",
       r.star_post.strip == clear and r.post[0].strip == clear)
+
+print("\n=== 13. the low-sun gap: no Maxar optical strip, and the message says until when ===")
+# Ethan's 2026 autumn searches came back with before-strips only and the tab said
+# "search again later" for events whose after-window could not hold a strip until
+# February. The gap is the sun, not the catalog.
+check("noon sun at 60°N: ~30° at the March equinox, ~53.4° at the June solstice",
+      abs(R.noon_sun_deg(60.0, datetime(2026, 3, 20).date()) - 30.0) < 0.6
+      and abs(R.noon_sun_deg(60.0, datetime(2026, 6, 21).date()) - 53.44) < 0.1)
+# the lowest-sun days that DID get strips in the 2026-12-10 calibration (60–63°N)
+calib = ((60.6, datetime(2025, 10, 28)), (62.1, datetime(2025, 10, 24)),
+         (60.2, datetime(2026, 2, 12)), (63.1, datetime(2026, 2, 20)))
+check("every calibration strip day is outside the gap (the floor never hides a real strip)",
+      all(R.low_sun_gap(la, d.replace(tzinfo=UTC)) is None for la, d in calib))
+g = R.low_sun_gap(61.4, datetime(2026, 12, 21, tzinfo=UTC))
+check(f"61.4°N, midwinter: a gap {g[0]:%Y-%m-%d} → {g[1]:%Y-%m-%d}, late Oct to mid Feb",
+      datetime(2026, 10, 20, tzinfo=UTC) <= g[0] <= datetime(2026, 11, 5, tzinfo=UTC)
+      and datetime(2027, 2, 8, tzinfo=UTC) <= g[1] <= datetime(2027, 2, 22, tzinfo=UTC))
+check("…whose ends are exact: last light day, first dark day, first light day again",
+      R.noon_sun_deg(61.4, (g[0] - timedelta(days=1)).date()) >= R.SUN_FLOOR_DEG
+      > R.noon_sun_deg(61.4, g[0].date())
+      and R.noon_sun_deg(61.4, g[1].date()) >= R.SUN_FLOOR_DEG
+      > R.noon_sun_deg(61.4, (g[1] - timedelta(days=1)).date()))
+check("no gap in July, none at 35°N, and the southern one sits in June",
+      R.low_sun_gap(61.4, datetime(2026, 7, 1, tzinfo=UTC)) is None
+      and R.low_sun_gap(35.0, datetime(2026, 12, 21, tzinfo=UTC)) is None
+      and R.low_sun_gap(-61.4, datetime(2026, 6, 21, tzinfo=UTC)) is not None
+      and R.low_sun_gap(None, datetime(2026, 12, 21, tzinfo=UTC)) is None)
+
+DEC10 = datetime(2026, 12, 10, 22, tzinfo=UTC)
+GAP = R.low_sun_gap(LAT, DEC10)          # mk()'s footprints sit on LAT, so stay there
+
+
+def autumn(origin, post_days=90, now=DEC10, strips=None, **kw):
+    t0, t1 = R.search_window(origin, 365, post_days, now_utc=now)
+    s = [mk(origin - timedelta(days=40), 15.0)] if strips is None else strips
+    return R.rank(s, origin, LAT, LON, 5.0, t0=t0, t1=t1, now_utc=now, **kw)
+
+
+oct18 = datetime(2026, 10, 18, 16, 56, tzinfo=UTC)
+r = autumn(oct18)
+msg = " ".join(r.messages)
+n18 = round((GAP[0] - oct18).total_seconds() / 86400.0)
+check(f"Oct-18 event searched Dec 10: only the first {n18} d could hold a strip, and when it "
+      "resumes — never 'yet … search again later'",
+      len(r.pre) == 1 and not r.post
+      and f"Only the first {n18} d after the event can hold an after-strip" in msg
+      and f"to {GAP[1]:%Y-%m-%d}" in msg and f"Search again after {GAP[1]:%Y-%m-%d}" in msg
+      and "SAR" in msg and "yet:" not in msg and "search again later" not in msg)
+eve = GAP[0] - timedelta(hours=8)
+msg = " ".join(autumn(eve).messages)
+check("an event hours before the gap: 'less than a day', not 'the first 0 d'",
+      "Less than a day after the event can hold an after-strip" in msg and " 0 d" not in msg)
+nov16 = datetime(2026, 11, 16, 1, 6, tzinfo=UTC)
+msg = " ".join(autumn(nov16).messages)
+check("Nov-16 event: in the gap, search again after it ends",
+      "The event is in the low-sun gap" in msg and f"Search again after {GAP[1]:%Y-%m-%d}" in msg)
+msg = " ".join(autumn(nov16, strips=[], canary_hits=12).messages)
+check("nothing in the circle at all, in the gap: the canary line AND the gap",
+      "holds 12 within 50 km" in msg and "The event is in the low-sun gap" in msg)
+aug = GAP[0] - timedelta(days=89)           # its 90-d window ends a day into the gap
+r = autumn(aug)
+msg = " ".join(r.messages)
+check("an August event whose 90-d window ENDED in the gap: the sun is not blamed "
+      "(89 light days held nothing; widening is the advice)",
+      len(r.pre) == 1 and R.after_low_sun(LAT, aug, aug + timedelta(days=90), DEC10) is None
+      and "low-sun" not in msg and "can hold" not in msg and "No after-event VHR in 90 d" in msg)
+sep25 = datetime(2025, 9, 15, tzinfo=UTC)
+msg = " ".join(autumn(sep25, post_days=730).messages)
+check("a window that spans a whole light season and ends in the NEXT gap: not blamed either",
+      R.after_low_sun(LAT, sep25, DEC10, DEC10) is None and "can hold" not in msg)
+jul = datetime(2026, 7, 20, tzinfo=UTC)
+msg = " ".join(autumn(jul, now=datetime(2026, 7, 25, tzinfo=UTC)).messages)
+check("a July event searched 5 d later keeps the 'yet … search again later' wording",
+      "yet: the event is 5 d old" in msg and "low-sun" not in msg)
+check("low_sun_text is '' when the sun does not explain it, so the tab note stays hidden",
+      R.low_sun_text(LAT, jul, jul + timedelta(days=5), jul + timedelta(days=5)) == ""
+      and R.low_sun_text(LAT, oct18, DEC10, DEC10).startswith("Only the first"))
 
 print(f"\n{OK} passed, {FAIL} failed")
 print("ALL PASS" if not FAIL else "FAILURES")

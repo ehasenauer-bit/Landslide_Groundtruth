@@ -534,8 +534,9 @@ class GegdTab(QWidget):
         self.post_days_spin.setSuffix(" d")
         self.post_days_spin.setToolTip(
             "How far after the event to look (never past now). The ranking prefers the "
-            "FIRST good after-strip, because early snow can bury a deposit. No Daily "
-            "Take is collected Dec–Jan at these latitudes.")
+            "FIRST good after-strip, because early snow can bury a deposit. Maxar "
+            "collects no optical strip while the noon sun is below about 16°: at "
+            "60–63°N that is about late October to mid-February.")
         days = QHBoxLayout()
         days.setContentsMargins(0, 0, 0, 0)
         days.addWidget(QLabel("before"))
@@ -628,9 +629,9 @@ class GegdTab(QWidget):
         self.third_party_check.setToolTip(
             "GEGD also serves other vendors' collects (Umbra, ICEYE and Capella X-band "
             "SAR, sometimes SkySat or BlackSky). They come under their own licences, "
-            "are graded 'context' and are never ★ — but in Dec–Jan, when no Maxar "
-            "Daily Take is collected this far north, X-band SAR may be the only VHR "
-            "after-look.")
+            "are graded 'context' and are never ★ — but from about late October to "
+            "mid-February, when the sun is too low for Maxar to collect this far "
+            "north, X-band SAR may be the only VHR after-look.")
         form.addRow(self.third_party_check)
 
         self.ona_max_spin.valueChanged.connect(self._schedule_rerank)
@@ -980,11 +981,9 @@ class GegdTab(QWidget):
             notes.append(f"The before-window reaches past the start of GEGD's online "
                          f"archive (around {floor}); nothing older can come back.")
         ll = self._latlon()
-        if (origin.month in R.WINTER_MONTHS and ll is not None
-                and abs(ll[0]) >= R.WINTER_LAT):
-            notes.append("No Maxar Daily Take is collected Dec–Jan at this latitude: "
-                         "after-strips usually start about February. The SAR tab sees "
-                         "through the dark.")
+        dark = R.low_sun_text(ll[0], origin, t1) if ll is not None else ""
+        if dark:
+            notes.append(dark + " The SAR tab sees through the dark.")
         if origin > datetime.now(timezone.utc):
             notes.append("The event time is in the future — check the date, and that it "
                          "is UTC.")
@@ -1207,10 +1206,13 @@ class GegdTab(QWidget):
         s = self._search
         if s is None or self._torn_down:
             return None
+        # The messages speak as of the search ("From the last search, …"): a window
+        # that reached now THEN still reads that way when the project reopens later,
+        # so an empty after-side keeps its low-sun / "yet" explanation.
         ranked = R.rank(s["strips"], s["origin"], s["lat"], s["lon"], s["r_km"],
                         self._filters(), t0=s["t0"], t1=s["t1"],
                         nearest_pre=s["nearest_pre"], nearest_post=s["nearest_post"],
-                        canary_hits=s["canary_hits"])
+                        canary_hits=s["canary_hits"], now_utc=s.get("searched_utc"))
         self._ranked = ranked
         listed = {r.strip.feature_id for r in ranked.pre + ranked.post}
         if reset_picks:

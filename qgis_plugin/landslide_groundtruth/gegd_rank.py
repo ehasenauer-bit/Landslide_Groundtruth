@@ -60,6 +60,7 @@ __all__ = [
     "incidence_deg", "relief_shift_m", "grade", "strip_score", "pair_cost",
     "best_pair", "stereo_mates", "empty_state_message", "rank", "alaska_str",
     "hint_candidate", "NOT_FOUND", "MAX_PRE_DAYS", "MAX_POST_DAYS",
+    "noon_sun_deg", "low_sun_gap", "after_low_sun", "low_sun_text", "SUN_FLOOR_DEG",
 ]
 
 # ---------------------------------------------------------------- constants
@@ -81,8 +82,14 @@ TAN_UNKNOWN = 1.0                 # a strip with no off-nadir is priced as ~45°
 K_PAIR = 5
 STEREO_MAX_S = 300.0              # in-track stereo mates are seconds apart
 VISUAL_ONA_CAP = 45.0             # "Also list 30–45° as visual only": never past 45
-WINTER_MONTHS = (11, 12, 1, 2)    # no Daily Take Dec–Jan above ~55°N (sun < 15°)
-WINTER_LAT = 55.0
+# Vantor collects no optical strip while the sun is low. Calibrated 2026-12-10 on
+# the 262 Daily Take strips in ~40 Alaska projects' saved searches (60–63.5°N,
+# 2024-09..2026-10): none was taken with sun below 15.98°, and none on a UTC day
+# whose noon sun (by noon_sun_deg) was under 15.65°. 0.15° below that, so a
+# "resumes about" date is never later than the archive shows. The gap then runs
+# about Nov 2 → Feb 11 at 60°N, Oct 29 → Feb 15 at 61.4°N, Oct 23 → Feb 21 at 63.5°N.
+SUN_FLOOR_DEG = 15.5
+SUN_FLOOR_TXT = "about 16°"       # what the messages call it (strips' own sun angle)
 GRADE_ORDER = {"mapping": 0, "visual": 1, "context": 2}
 # The widest windows the tab offers (its spin-box maxima). A nearest strip beyond
 # them is named as such, never as advice to type a number the box refuses.
@@ -223,6 +230,101 @@ def alaska_str(when):
     elif loc.date() > u.date():
         day = " (next day)"
     return f"{loc:%Y-%m-%d %H:%M} {name}{day}"
+
+
+# ---------------------------------------------------------------- low sun
+
+def _declination_deg(day):
+    """The sun's declination on a date (Spencer 1971, good to ~0.04°)."""
+    g = 2.0 * math.pi / 365.0 * (day.timetuple().tm_yday - 1)
+    return math.degrees(0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g)
+                        - 0.006758 * math.cos(2 * g) + 0.000907 * math.sin(2 * g)
+                        - 0.002697 * math.cos(3 * g) + 0.00148 * math.sin(3 * g))
+
+
+def noon_sun_deg(lat, day):
+    """The sun's highest elevation on that UTC day at latitude ``lat`` (no refraction)."""
+    return 90.0 - abs(float(lat) - _declination_deg(day))
+
+
+def _dark(lat, day):
+    return noon_sun_deg(lat, day) < SUN_FLOOR_DEG
+
+
+def _midnight(day):
+    return datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+
+
+def low_sun_gap(lat, when):
+    """(first dark day, first light day) of the low-sun gap holding ``when``'s UTC
+    date, as aware UTC midnights: no Vantor optical strip is collected from the
+    first up to the second. None when that day's noon sun reaches SUN_FLOOR_DEG,
+    or ``lat`` / ``when`` is missing. Every latitude has light days (even the pole
+    sees 23° in June), so both ends always exist."""
+    u = _utc(when)
+    if lat is None or u is None or not _dark(lat, u.date()):
+        return None
+    one = timedelta(days=1)
+    a = b = u.date()
+    for _ in range(366):
+        if not _dark(lat, a - one):
+            break
+        a -= one
+    for _ in range(366):
+        b += one
+        if not _dark(lat, b):
+            break
+    return _midnight(a), _midnight(b)
+
+
+def after_low_sun(lat, origin_utc, t1, now_utc=None):
+    """The low-sun gap that empties an after-window, as (gap_start, gap_end, in_gap),
+    or None when the sun does not explain it.
+
+    ``in_gap``: the event itself fell in the gap. Otherwise the window reaches now
+    (``t1`` within 5 min of it) and now lies in the FIRST gap after the event: only
+    the days from the event to gap_start could hold a strip, and no new one can
+    arrive before gap_end. A window that ended earlier (widening it is the advice
+    then), ends in daylight, or spans a whole light season is None."""
+    o = _utc(origin_utc)
+    gap = low_sun_gap(lat, o)
+    if gap is not None:
+        return gap[0], gap[1], True
+    end = _utc(t1)
+    now = _utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    if o is None or end is None or end <= o or end < now - timedelta(minutes=5):
+        return None
+    gap = low_sun_gap(lat, end)
+    if gap is None:
+        return None
+    first = o.date()
+    if all(not _dark(lat, first + timedelta(days=i))
+           for i in range((gap[0].date() - first).days)):
+        return gap[0], gap[1], False
+    return None
+
+
+def _lat_txt(lat):
+    lat = float(lat)
+    return f"{abs(lat):.1f}°{'N' if lat >= 0 else 'S'}"
+
+
+def low_sun_text(lat, origin_utc, t1, now_utc=None):
+    """One or two sentences on the low-sun gap that empties this after-window, or ''.
+
+    Shared by the empty-state message and the tab's before-you-search note."""
+    got = after_low_sun(lat, origin_utc, t1, now_utc)
+    if got is None:
+        return ""
+    a, b, in_gap = got
+    why = (f"no Maxar optical strip is collected here from about {a:%Y-%m-%d} to "
+           f"{b:%Y-%m-%d} (noon sun at {_lat_txt(lat)} below {SUN_FLOOR_TXT})")
+    if in_gap:
+        return f"The event is in the low-sun gap: {why}."
+    n = round((a - _utc(origin_utc)).total_seconds() / 86400.0)
+    span = ("Less than a day" if n < 1 else
+            "Only the first day" if n == 1 else f"Only the first {n} d")
+    return f"{span} after the event can hold an after-strip: {why}."
 
 
 # ---------------------------------------------------------------- geometry
@@ -625,10 +727,12 @@ def empty_state_message(ranked, origin_utc, *, lat=None, t0=None, t1=None,
     # returned nothing usable, and must read that way, not as an axis-order bug.
     returned = listed + ranked.n_outside
     floor_txt = f"{ARCHIVE_FLOOR_UTC:%Y-%m-%d}"
-    winter = (o.month in WINTER_MONTHS and (lat is None or abs(float(lat)) >= WINTER_LAT))
-    winter_txt = ("No Maxar Daily Take is collected in Dec–Jan at this latitude (sun "
-                  "below ~15°); the first possible after-strip is about February. Try "
-                  "the SAR tab, or tick Include third-party for X-band SAR.")
+    # The low sun, not the catalog, explains an empty after-side when the event fell
+    # in the gap or the window ends in it (Oct-28 event, searched in December).
+    dark = after_low_sun(lat, o, t1u, now)
+    dark_txt = low_sun_text(lat, o, t1u, now) if dark else ""
+    reaches_now = t1u is None or t1u >= now - timedelta(minutes=5)
+    sar_txt = "try the SAR tab, or tick Include third-party for X-band SAR."
     future_txt = "The event time is in the future; check the date and that it is UTC."
     age = (now - o).total_seconds() / 86400.0
     has_later = nearest_post is not None and nearest_post != NOT_FOUND
@@ -657,6 +761,15 @@ def empty_state_message(ranked, origin_utc, *, lat=None, t0=None, t1=None,
         return (f"nearest later strip {_strip_hint(nearest_post)}. Widen the "
                 f"after-window to {need} days to include it.")
 
+    def dark_tail():
+        """What to do about a low-sun gap: the strip beyond the window, else when to
+        search again, else the SAR tab."""
+        if has_later:
+            return "The " + later_hint()
+        if reaches_now and dark[1] > now:
+            return f"Search again after {dark[1]:%Y-%m-%d}; until then {sar_txt}"
+        return sar_txt[0].upper() + sar_txt[1:]
+
     def no_pre_line():
         """The before side holds nothing usable (not merely hidden)."""
         span = f"in {(o - t0u).total_seconds() / 86400.0:.0f} d" if t0u else "in the window"
@@ -683,9 +796,9 @@ def empty_state_message(ranked, origin_utc, *, lat=None, t0=None, t1=None,
         msg += context_note(ctx_post)
         if age < 0:
             return msg + " — " + future_txt[0].lower() + future_txt[1:]
-        if winter:
-            # The winter gap explains it; a strip found beyond the window still helps.
-            return winter_txt + (" The " + later_hint() if has_later else "")
+        if dark:
+            # The low sun explains it; a strip found beyond the window still helps.
+            return f"{msg}. {dark_txt} {dark_tail()}"
         if nearest_post == NOT_FOUND or (nearest_post is None and t1u is not None
                                          and t1u >= now - timedelta(minutes=5)):
             return msg + (f" yet: the event is {age:.0f} d old. New strips appear 2–8 h "
@@ -715,8 +828,8 @@ def empty_state_message(ranked, origin_utc, *, lat=None, t0=None, t1=None,
                          "multi-year composites, never a before/after image.)")
         if age < 0:
             lines.append(future_txt)
-        elif winter:
-            lines.append(winter_txt)
+        elif dark:
+            lines.append(f"{dark_txt} {dark_tail()}")
         return "\n".join(lines)
 
     if listed == 0:
